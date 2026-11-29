@@ -234,40 +234,74 @@ func (s *Service) BackfillCovers(ctx context.Context, api *tg.Client) {
 	}
 }
 
-// backfillShowCover 为单部剧回填缩略图封面。
-// 库里只留索引，不再保存文档的缩略图清单，所以这里直接重新拉一次来源消息
-// 拿最新的 file_reference 与缩略图类型——旧做法先试库里存的引用，实测几乎
-// 必然 FILE_REFERENCE_EXPIRED，白跑一次下载。
+// backfillShowCover 为单部剧回填封面。
+// 顺序：已下载的相册海报 > 视频缩略图（多试几条来源消息）> 排队下载海报。
+// 海报优先是因为频道发的海报本身就是封面图，比视频缩略图更合适，
+// 而旧逻辑只试第一条视频的缩略图——那条视频没缩略图就直接失败，
+// 哪怕这部剧明明登记着海报、或者别的集有缩略图。
 func (s *Service) backfillShowCover(ctx context.Context, api *tg.Client, showID int64) bool {
+	if s.tryPhotoCover(showID) {
+		return true
+	}
 	if !s.rpcGate.wait(ctx, coverFetchGap) {
 		return false
 	}
-	doc, err := s.refreshShowDoc(ctx, api, showID)
+	// 库里只留索引，不再保存文档的缩略图清单，所以这里直接重新拉一次来源消息
+	// 拿最新的 file_reference 与缩略图类型——旧做法先试库里存的引用，实测几乎
+	// 必然 FILE_REFERENCE_EXPIRED，白跑一次下载。
+	anchors, err := s.db.ListShowDocAnchors(showID, 3)
 	if err != nil {
-		// 没缩略图/消息不可用也可能返回错误，统一按失败处理，冷却期后再说
-		s.noteFlood(err)
 		log.Printf("回填封面失败 show=%d: %v", showID, err)
 		return false
 	}
-	if thumb := pickThumb(doc); thumb != nil {
-		if err := s.downloadThumb(ctx, api, showID, doc.ID, doc.AccessHash, doc.FileReference, thumb.Type); err == nil {
-			return true
-		} else {
+	for _, a := range anchors {
+		doc, err := s.messageDoc(ctx, api, a.ChatPK, a.MessageID)
+		if err != nil {
+			// 没缩略图/消息不可用也可能返回错误，统一按失败处理，冷却期后再说
 			s.noteFlood(err)
 			log.Printf("回填封面失败 show=%d: %v", showID, err)
+			continue
 		}
+		if thumb := pickThumb(doc); thumb != nil {
+			if err := s.downloadThumb(ctx, api, showID, doc.ID, doc.AccessHash, doc.FileReference, thumb.Type); err == nil {
+				return true
+			} else {
+				s.noteFlood(err)
+				log.Printf("回填封面失败 show=%d: %v", showID, err)
+			}
+		}
+	}
+	// 视频都没缩略图：把这部剧登记的海报排队下载，下载完成后
+	// runMediaJob 会自动把它当成封面（见 media.go）。
+	if queued, _ := s.warmShowPhotos(ctx, api, showID); queued {
+		return true
 	}
 	return false
 }
 
-// refreshShowDoc 重新拉取该剧任一来源消息，返回带最新 file_reference 的视频文档
-func (s *Service) refreshShowDoc(ctx context.Context, api *tg.Client, showID int64) (*tg.Document, error) {
-	anchor, ok, err := s.db.GetShowDocAnchor(showID)
-	if err != nil {
-		return nil, err
+// tryPhotoCover 用已下载到本地的相册图当封面：文件已在磁盘上，
+// 不需要再发任何请求。库里没记路径、但文件在默认位置的旧数据也顺带补记。
+func (s *Service) tryPhotoCover(showID int64) bool {
+	locs, err := s.db.ListShowPhotoLocs(showID)
+	if err != nil || len(locs) == 0 {
+		return false
 	}
-	if !ok {
-		return nil, fmt.Errorf("没有可用于刷新的来源消息")
+	for _, l := range locs {
+		if l.CachePath != "" && fileExistsSize(l.CachePath) {
+			if err := s.db.SetShowCover(showID, l.CachePath); err == nil {
+				return true
+			}
+			continue
+		}
+		if l.DocID > 0 {
+			p := filepath.Join(s.cfg.PhotoDir(), fmt.Sprintf("photo-%d.jpg", l.DocID))
+			if fileExistsSize(p) {
+				_ = s.db.SetPhotoCache(l.DocID, p)
+				if err := s.db.SetShowCover(showID, p); err == nil {
+					return true
+				}
+			}
+		}
 	}
-	return s.messageDoc(ctx, api, anchor.ChatPK, anchor.MessageID)
+	return false
 }

@@ -29,7 +29,7 @@ button{font-family:inherit;cursor:pointer}
 h1{font-size:18px;margin:0;letter-spacing:.5px}
 .brand p{margin:2px 0 0;font-size:11px;color:var(--sub)}
 .icon-btn{width:36px;height:36px;border-radius:12px;border:1px solid var(--line);
-  background:var(--bg2);color:var(--text);font-size:16px;line-height:1}
+  background:var(--bg2);color:var(--text);font-size:16px;line-height:1;position:relative}
 .icon-btn:active{transform:scale(.94)}
 .searchrow{display:flex;gap:8px;padding:10px 16px 4px}
 .searchrow input{flex:1;min-width:0;background:var(--bg2);border:1px solid var(--line);
@@ -388,7 +388,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
 </header>
 
 <div class="searchrow">
-  <input id="q" type="search" placeholder="搜索短剧名称" autocomplete="off">
+  <input id="q" type="search" placeholder="搜索短剧名称 / 拼音 / 首字母" autocomplete="off">
   <button id="btn-search">搜索</button>
 </div>
 
@@ -432,6 +432,14 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   <div class="sheet-body">
     <button class="sheet-close" id="chat-close">✕</button>
     <h3 class="d-h3" style="margin-top:0">频道管理 <span id="chat-sum"></span></h3>
+    <div class="cs">已加入的短剧频道可以整理进 Telegram 的「短剧」分组，不在主聊天列表里出现，不影响正常使用。</div>
+    <div class="cache-row">
+      <div class="cm">
+        <div class="cn">短剧分组</div>
+        <div class="cs" id="organize-sub">把已启用的短剧频道放进「短剧」分组</div>
+      </div>
+      <button class="cache-clear" id="btn-organize" type="button">整理分组</button>
+    </div>
     <div id="chat-list-d"></div>
   </div>
 </div>
@@ -512,11 +520,11 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   <div class="sheet-body">
     <button class="sheet-close" id="rec-close">✕</button>
     <h3 class="d-h3" style="margin-top:0">加入推荐频道 <span id="rec-sum"></span></h3>
-    <p class="rec-tip">首次使用建议加入以下短剧频道，加入后自动开始采集。已是成员的会自动跳过。</p>
+    <p class="rec-tip">首次使用建议加入以下短剧频道，加入后自动开始采集。已是成员的会自动跳过。加入后这些频道会放进 Telegram 的「短剧」分组，不在主聊天列表里出现。<br><b style="color:#c33">注意：频道内可能有广告、推广或付费引导内容，请勿轻信，不要点击不明链接、不要转账。</b></p>
     <div id="rec-list"></div>
     <div class="d-actions" style="margin-top:16px">
-      <button id="rec-skip" type="button">暂不加入</button>
-      <button id="rec-join-all" class="primary" type="button">一键加入</button>
+      <button id="rec-skip" type="button">取消</button>
+      <button id="rec-join-all" class="primary" type="button">确认加入</button>
     </div>
   </div>
 </div>
@@ -682,7 +690,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   }
 
   var state = {
-    mode: 'all',
+    mode: 'reco',
     tag: '',
     page: 1,
     total: 0,
@@ -1203,16 +1211,19 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   function renderTabs() {
     var tabs = $('tabs');
     var html = '';
-    // 排序页签：固定在「历史」前面；榜单模式用不上排序，直接隐藏
+    // 排序页签：固定在「历史」前面；榜单/推荐模式用不上排序，直接隐藏
     if (state.mode !== 'rank') {
       html += '<button class="chip sort-chip' + (state.sortMode === 'episodes' ? ' on' : '') + '" id="sort-chip"' +
         ' title="切换排序方式">' + (state.sortMode === 'episodes' ? '集数↓' : '自然↑') + '</button>';
     }
-    var items = [
+    // 推荐来自全部榜单聚合：榜单还没准备好（一个有条目的榜单都没有）时不显示推荐页签
+    var items = [];
+    if ((state.rankBoards || []).length > 0) items.push({ k: 'reco', n: '推荐' });
+    items.push(
       { k: 'all', n: '全部' },
       { k: 'history', n: '🕘 历史' },
       { k: 'favorites', n: '♥ 收藏' }
-    ];
+    );
     items.forEach(function (it) {
       var num = '';
       if (it.k === 'favorites' && state.favUpdates > 0) {
@@ -1293,11 +1304,15 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     if (state.mode === 'history' && s.progress) {
       prog = '<div class="progress"><i style="width:' + Math.round(s.progress * 100) + '%"></i></div>';
     }
-    // 排行榜名次角标：前三名 TOP1~TOP3 单独配色，其余显示 #名次
+    // 排行榜名次角标：按匹配后重新编的序号显示，前三名 TOP1~TOP3 单独配色，其余显示 #序号；
+    // 推荐页只显示一个 🔥，不带名次
     var rank = '';
-    if (state.mode === 'rank' && s.rank) {
-      rank = '<span class="rank-ribbon' + (s.rank <= 3 ? ' t' + s.rank : '') + '">' +
-        (s.rank <= 3 ? 'TOP' + s.rank : '#' + s.rank) + '</span>';
+    if (state.mode === 'rank' && (s.seq || s.rank)) {
+      var rn = s.seq || s.rank;
+      rank = '<span class="rank-ribbon' + (rn <= 3 ? ' t' + rn : '') + '">' +
+        (rn <= 3 ? 'TOP' + rn : '#' + rn) + '</span>';
+    } else if (state.mode === 'reco') {
+      rank = '<span class="rank-ribbon">🔥</span>';
     }
     return '<div class="card" data-idx="' + i + '">' +
       '<div class="cover">' + cover + upd + rank +
@@ -1313,6 +1328,12 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       if (s.heat) nr.push(s.heat);
       if (s.ep_count) nr.push(s.ep_count + '集');
       return nr.join(' · ') || '短剧';
+    }
+    if (state.mode === 'reco') {
+      var rc = [];
+      if (s.boards > 1) rc.push('上榜' + s.boards + '个榜');
+      if (s.ep_count) rc.push(s.ep_count + '集');
+      return rc.join(' · ') || '短剧';
     }
     if (state.mode === 'history') {
       var pct = Math.round((s.progress || 0) * 100);
@@ -1362,7 +1383,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       };
     });
     $('more').hidden = state.list.length >= state.total ||
-      state.mode === 'history' || state.mode === 'rank';
+      state.mode === 'history' || state.mode === 'rank' || state.mode === 'reco';
   }
 
   // ---- 排行榜：数据来自 /api/rankings，条目已与本地片库匹配过 ----
@@ -1386,6 +1407,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
         if (Object.prototype.hasOwnProperty.call(s, k)) o[k] = s[k];
       }
       o.rank = it.rank;
+      o.seq = it.seq || 0;
       o.heat = it.heat || '';
       o.url = it.url || '';
       o.title = it.title || '';
@@ -1420,6 +1442,11 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       state.rankBoards = boards;
       if (!rankBoardByKey(state.rankKey)) state.rankKey = boards.length ? boards[0].key : '';
       if (changed) renderTabs();
+      // 榜单突然没了时不要留在推荐页，切回全部
+      if (state.mode === 'reco' && boards.length === 0) {
+        state.mode = 'all';
+        load();
+      }
       if (state.mode === 'rank') {
         fillRankList();
         renderList(true);
@@ -1443,6 +1470,28 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       p = state.rankBoards.length
         ? Promise.resolve().then(fillRankList)
         : loadRankings().then(fillRankList);
+    } else if (state.mode === 'reco') {
+      // 推荐也是一次性拿到的完整列表：全部榜单去重匹配后按名次聚合，
+      // 不带名次角标（cardHTML 只在 rank 模式渲染角标）
+      p = api('/api/rankings/recommended').then(function (d) {
+        var items = (d && d.items) || [];
+        state.list = items.map(function (it) {
+          var s = it.show || {};
+          var o = {};
+          for (var k in s) {
+            if (Object.prototype.hasOwnProperty.call(s, k)) o[k] = s[k];
+          }
+          o.best_rank = it.best_rank || 0;
+          o.top1 = it.top1 || 0;
+          o.boards = it.boards || 0;
+          o.show_name = s.name || '';
+          return o;
+        });
+        if (state.sortMode === 'episodes') {
+          state.list = state.list.slice().sort(function (a, b) { return (b.ep_count || 0) - (a.ep_count || 0); });
+        }
+        state.total = state.list.length;
+      });
     } else if (state.mode === 'history') {
       p = api('/api/history?limit=50').then(function (d) {
         state.list = d.list || [];
@@ -1478,10 +1527,12 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     var chain = p.then(function () {
       $('empty-msg').textContent = state.mode === 'rank'
         ? ((state.rankMeta && state.rankMeta.total) ? '榜单里的剧本地库还没有，先同步频道再来看看' : '榜单还没准备好')
-        : '暂无内容';
+        : (state.mode === 'reco' ? '榜单还没准备好' : '暂无内容');
       renderList(!append);
       if (state.mode === 'rank') {
         $('sub').textContent = rankSubText();
+      } else if (state.mode === 'reco') {
+        $('sub').textContent = '推荐 ' + state.total + ' 部 · 来自全部排行榜';
       } else if (state.mode === 'all' && !state.keyword) {
         // 「全部」是不是真的一部都没有：空状态里的「加入推荐频道」入口靠它判断
         state.libEmpty = state.total === 0;
@@ -1518,14 +1569,23 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     return parts.join('、');
   }
 
+  // 合并集显示：单视频覆盖多集时（episode_end > episode_no）显示「16/17」，
+  // 点播该视频；平时只显示集号。episode_end 缺失时按单集处理。
+  function epLabel(e) {
+    if (!e) return '';
+    var n = e.episode_no, end = e.episode_end;
+    return (end && end > n) ? n + '/' + end : String(n);
+  }
+
   function missingEps(eps) {
     var have = {};
     var max = 0;
     (eps || []).forEach(function (e) {
-      var n = e.episode_no;
+      var n = e.episode_no, end = (e.episode_end && e.episode_end > n) ? e.episode_end : n;
       if (!n || n <= 0) return;
-      have[n] = 1;
-      if (n > max) max = n;
+      // 合并集覆盖的集号都算已有（如 16/17 覆盖 16 和 17），不报缺集
+      for (var k = n; k <= end; k++) have[k] = 1;
+      if (end > max) max = end;
     });
     if (!max || max > 300) return [];
     var out = [];
@@ -1729,7 +1789,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       var curEp = historyItem ? historyItem.episode_id : (d.continue ? d.continue.episode_id : 0);
       $('d-eps').innerHTML = eps.map(function (e) {
         return '<button data-ep="' + e.id + '" class="' + (e.id === curEp ? 'cur' : '') + '">' +
-          e.episode_no + '</button>';
+          epLabel(e) + '</button>';
       }).join('');
       Array.prototype.forEach.call($('d-eps').querySelectorAll('button'), function (b) {
         b.onclick = function () {
@@ -1757,7 +1817,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
 
       var cont = d.continue;
       if (cont) {
-        $('d-open').textContent = '继续播放 第' + cont.episode_no + '集';
+        $('d-open').textContent = '继续播放 第' + epLabel(cont) + '集';
         $('d-open').onclick = function () {
           var ep = eps.filter(function (x) { return x.id === cont.episode_id; })[0];
           playEpisode(ep || eps[0]);
@@ -1769,7 +1829,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
 
       if (historyItem && historyItem.episode_id) {
         var hit = eps.filter(function (x) { return x.id === historyItem.episode_id; })[0];
-        if (hit) { $('d-open').textContent = '继续播放 第' + hit.episode_no + '集'; }
+        if (hit) { $('d-open').textContent = '继续播放 第' + epLabel(hit) + '集'; }
       }
     }).catch(function (e) {
       $('d-name').textContent = '加载失败';
@@ -1816,7 +1876,9 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     // retriedFromStart 本集是否已经用过「从头重试」；dragPct 拖动中预览的进度比例
     bootT: 0, playedOnce: false, retriedFromStart: false, dragPct: null,
     // 清晰度：quality=0 表示自动，否则是变体 ID；curVq 是当前 src 实际使用的变体
-    quality: 0, curVq: 0, qualities: [], qseq: 0, qualityT: 0
+    quality: 0, curVq: 0, qualities: [], qseq: 0, qualityT: 0,
+    // prefetched 本集是否已触发过下一集预取
+    prefetched: false
   };
 
   function playUrl(ep, chat, vq) {
@@ -1828,6 +1890,17 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   function qualitiesUrl(ep, chat) {
     return '/api/episodes/' + ep.id + '/qualities' + (chat ? ('?chat=' + chat) : '');
   }
+
+  // prefetchNext 下一集预取：播到一半/快播完时把下一集头两块提前进
+  // 服务端缓存，切集首帧不用再等 Telegram。服务端播当前集时也会
+  // 自动触发一次，这里是前端的第二道保险（宿主播放器直链不走服务端
+  // 触发、或第一次预取失败时，播到 80% 再补一次）。
+  function prefetchNext() {
+    if (!P.ep || P.prefetched || P.idx < 0 || P.idx >= P.episodes.length - 1) return;
+    P.prefetched = true;
+    api('/api/episodes/' + P.ep.id + '/prefetch-next', { method: 'POST' }).catch(function () { });
+  }
+
   function linesUrl(ep) { return '/api/episodes/' + ep.id + '/lines'; }
 
   function fmtClock(sec) {
@@ -2223,7 +2296,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     P.idleT = setTimeout(function () {
       if ($('rp-layer').hidden || sheetsOpen() || !P.video || P.video.paused) return;
       layer.classList.add('idle');
-    }, 3000);
+    }, 1500);
   }
 
   function saveProgress(force) {
@@ -2317,6 +2390,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       if (P.tries > 0 && Date.now() - P.playingSince > 8000) P.tries = 0;
       keepRate();
       saveProgress(false);
+      if (el.duration > 0 && el.currentTime / el.duration > 0.8) prefetchNext();
     });
     el.addEventListener('play', function () {
       $('rp-slide').classList.remove('paused');
@@ -2684,12 +2758,12 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     var ep = P.ep, show = P.show || {};
     if (!ep) return;
     var total = P.episodes.length;
-    $('rp-tt').textContent = '第' + ep.episode_no + '集' + (total > 1 ? ' / 共' + total + '集' : '');
-    $('rp-title').textContent = '《' + (show.name || '') + '》 第' + ep.episode_no + '集';
+    $('rp-tt').textContent = '第' + epLabel(ep) + '集' + (total > 1 ? ' / 共' + total + '集' : '');
+    $('rp-title').textContent = '《' + (show.name || '') + '》 第' + epLabel(ep) + '集';
     var intro = show.intro || '';
     $('rp-desc').textContent = intro;
     $('rp-desc').hidden = !intro;
-    $('rp-epstext').textContent = '选集 · 共' + total + '集 · 当前第' + ep.episode_no + '集';
+    $('rp-epstext').textContent = '选集 · 共' + total + '集 · 当前第' + epLabel(ep) + '集';
     var poster = BASE + '/api/covers/' + show.id;
     $('rp-poster').style.backgroundImage = 'url("' + poster + '")';
     $('rp-fav').classList.toggle('on', !!state.favorited);
@@ -2800,7 +2874,9 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       renderQuality();
       relockOrientationIfFullscreen();
       // 首次拿到列表时让 Auto 生效：与当前实际播放的版本不同才换，避免无谓重载。
-      if (!P.quality && P.qualities.length >= 2) {
+      // 只在首帧出来前换档：已经播上了（playedOnce）就不再重载——
+      // 3.5 秒后的二次拉取如果还换档，播着播着会重新缓冲。
+      if (!P.quality && P.qualities.length >= 2 && !P.playedOnce) {
         var pick = pickAutoQuality();
         // 用 applyQuality(0) 而不是 applyQuality(pick)：自动档要保持 P.quality=0，
         // 否则按钮会显示成手动选中的「720P」，菜单也不再勾选「自动」。
@@ -2844,7 +2920,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     var box = $('rp-eps-list');
     box.innerHTML = P.episodes.map(function (e, i) {
       return '<button type="button" data-idx="' + i + '"' +
-        (P.ep && e.id === P.ep.id ? ' class="on"' : '') + '>' + e.episode_no + '</button>';
+        (P.ep && e.id === P.ep.id ? ' class="on"' : '') + '>' + epLabel(e) + '</button>';
     }).join('');
   }
 
@@ -2902,6 +2978,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     P.playingSince = 0;
     P.retriedFromStart = false;
     P.dragPct = null;
+    P.prefetched = false;
     // 换集回到自动清晰度
     P.quality = 0;
     P.curVq = 0;
@@ -2917,6 +2994,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     renderEps();
     renderTags();
     setSrc(playUrl(P.ep));
+    prefetchNext();
     var token = ++P.seq;
     var ep = P.ep;
     api(linesUrl(ep)).then(function (d) {
@@ -2995,7 +3073,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     var s = d.show || {};
     var eps = (d.episodes || []).map(function (e) {
       return {
-        name: '第' + e.episode_no + '集',
+        name: '第' + epLabel(e) + '集',
         url: BASE + '/api/episodes/' + e.id + '/play',
         resolve: false
       };
@@ -3013,7 +3091,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       vod_content: s.intro || '',
       vod_remarks: s.ep_count ? ('全' + s.ep_count + '集') : '',
       vod_play_from: 'TG短剧库',
-      mark: '第' + (ep.episode_no || 1) + '集',
+      mark: '第' + epLabel(ep) + '集',
       episodes: eps
     };
   }
@@ -3025,7 +3103,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     var fm = window.fm;
     if (!fm) return false;
     var direct = BASE + '/api/episodes/' + ep.id + '/play';
-    var title = ((d.show && d.show.name) || '') + ' 第' + ep.episode_no + '集';
+    var title = ((d.show && d.show.name) || '') + ' 第' + epLabel(ep) + '集';
     var toSingle = function () {
       if (typeof fm.play === 'function') {
         try {
@@ -3301,7 +3379,7 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       }
       if (t.woke) return;
       // 暂停时单击直接播放（画面上已有播放图标提示）；
-      // 播放中保持「单击唤出控件、快速连点暂停」
+      // 播放中单击切换控件显示/隐藏、快速连点暂停
       if (P.video && P.video.paused && !P.ended) {
         P.tapAt = 0;
         togglePlay();
@@ -3313,11 +3391,12 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
         togglePlay();
       } else {
         P.tapAt = now;
-        bumpIdle();
+        clearTimeout(P.idleT);
+        $('rp-layer').classList.add('idle');
       }
     }
     var usedTouch = false;
-    tap.addEventListener('touchstart', function (e) { usedTouch = true; onDown(e); }, { passive: true });
+    tap.addEventListener('touchstart', function (e) { usedTouch = true; P.lastTouchAt = Date.now(); onDown(e); }, { passive: true });
     tap.addEventListener('touchmove', onMove, { passive: true });
     tap.addEventListener('touchend', onUp);
     tap.addEventListener('touchcancel', function () {
@@ -3471,7 +3550,10 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     }
   });
   document.addEventListener('mousemove', function () {
-    if (!$('rp-layer').hidden) bumpIdle();
+    // 手机上每次点按后浏览器都会补发一次合成 mousemove：不拦的话，
+    // 刚用单击隐藏的控件会被它立刻再唤出来，看起来就是「再点也不隐藏」。
+    // 触摸后 1 秒内的 mousemove 一律忽略，桌面真鼠标移动不受影响。
+    if (!$('rp-layer').hidden && Date.now() - (P.lastTouchAt || 0) > 1000) bumpIdle();
   }, { passive: true });
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) saveProgress(true);
@@ -3724,9 +3806,27 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   $('chat-close').onclick = function () { openChats(false); };
   $('chat-mask').onclick = function () { openChats(false); };
 
+  // 整理分组：把已启用的短剧频道放进 Telegram 的「短剧」分组。
+  $('btn-organize').onclick = function () {
+    var btn = this;
+    btn.disabled = true;
+    btn.textContent = '整理中…';
+    api('/api/chats/organize', { method: 'POST' }).then(function (o) {
+      if (o && o.error) { toast('整理失败：' + o.error); return; }
+      var n = ((o && o.organized) || []).length;
+      var a = ((o && o.already) || []).length;
+      toast(n ? ('已整理 ' + n + ' 个频道到「短剧」分组' + (a ? ('（' + a + ' 个已在分组里）') : '')) : '短剧频道都已在「短剧」分组里');
+      refreshChats();
+    }).catch(function (e) { toast('整理失败：' + e.message); }).then(function () {
+      btn.disabled = false;
+      btn.textContent = '整理分组';
+    });
+  };
+
   $('btn-settings').onclick = function () { openSettings(true); };
   $('settings-close').onclick = function () { openSettings(false); };
   $('settings-mask').onclick = function () { openSettings(false); };
+
 
   // 退出登录：双击确认防误触，成功后刷新登录态（banner 回到未登录，库仍可浏览）
   var logoutArmedAt = 0;
@@ -3921,15 +4021,21 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
     btn.disabled = true;
     btn.textContent = '加入中…';
     api('/api/chats/join-recommend', { method: 'POST' }).then(function (res) {
-      var joined = ((res && res.joined) || []).length;
-      var already = ((res && res.already) || []).length;
-      var failed = ((res && res.failed) || []).length;
-      try { localStorage.setItem('tgdrama.rec_done', '1'); } catch (e) {}
+      var j = (res && res.join) || res || {};
+      var joined = (j.joined || []).length;
+      var already = (j.already || []).length;
+      var failed = (j.failed || []).length;
       if (joined || already) {
         toast('已加入 ' + joined + ' 个频道' + (already ? ('（' + already + ' 个原本已加入）') : ''));
       }
       if (failed) {
         toast(failed + ' 个加入失败，可稍后在频道管理里重试');
+      }
+      var o = res && res.organize;
+      if (o && o.error) {
+        toast('分组整理失败：' + o.error);
+      } else if (o && (o.organized || []).length) {
+        toast('已整理 ' + o.organized.length + ' 个频道到「短剧」分组');
       }
       loadRec();
       reloadLibrary();
@@ -3938,28 +4044,24 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       toast('加入失败：' + e.message);
     }).then(function () {
       recJoining = false;
-      btn.textContent = '一键加入';
+      btn.textContent = '确认加入';
       btn.disabled = false;
     });
   }
 
-  // 首次使用引导：登录后且没有已启用的频道时弹出；确认/取消后不再自动弹出
+  // 首次使用引导：登录后问后端要不要弹出「加入这些短剧频道」提醒。
+  // 后端按账号+内容决定：新账号首次登录会弹；取消不加入时只关掉本次，
+  // 下次启动如果还是没内容会再弹；加入后（或已有内容）就不再弹。
+  // 不再用 localStorage 永久标记——换号后旧标记会把新账号的提醒也拦掉。
   function maybeShowRecPrompt() {
-    var done = false;
-    try { done = localStorage.getItem('tgdrama.rec_done') === '1'; } catch (e) {}
-    refreshChannelState().then(function (enabled) {
-      if (done) return;
-      if (enabled > 0) {
-        // 已有自己的启用了的频道：视为设置完成，不再打扰
-        try { localStorage.setItem('tgdrama.rec_done', '1'); } catch (e) {}
-        return;
-      }
+    api('/api/chats/join-prompt').then(function (d) {
+      if (!d || !d.show) return;
       if (!$('rec-sheet').hidden) return;
       openRec(true);
-    });
+    }).catch(function () {});
   }
 
-  // 顶部提示条：账号下没有任何启用的短剧频道时一直挂着（不再要求先点过「暂不加入」）；
+  // 顶部提示条：账号下没有任何启用的短剧频道时一直挂着；
   // 空状态里已经有「加入推荐频道」按钮时就不重复顶一条。
   function updateRecBanner() {
     var el = $('rec-banner');
@@ -3976,7 +4078,8 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
   $('rec-close').onclick = function () { openRec(false); };
   $('rec-mask').onclick = function () { openRec(false); };
   $('rec-skip').onclick = function () {
-    try { localStorage.setItem('tgdrama.rec_done', '1'); } catch (e) {}
+    // 取消：本次不加入，只关掉弹层，不记永久标记。
+    // 下次启动时后端重新判断：没内容会再提醒，有内容就不再打扰。
     openRec(false);
     refreshChannelState();
   };
@@ -4005,14 +4108,18 @@ h1{font-size:18px;margin:0;letter-spacing:.5px}
       renderTabs();
     }).catch(function () { renderTabs(); });
     refreshFavBadge();
-    // 榜单由后端后台抓取：首屏先拉一次，还没抓到（首次启动要抓 5 个站点）就每 12 秒再试
+    // 榜单由后端后台抓取：首屏先拉一次，还没抓到（首次启动要抓 5 个站点）就每 12 秒再试；
+    // 首轮拉完再进首屏：榜单没准备好时默认不进推荐页，改看全部，等推荐页签出现后再由用户自己点进去。
     (function pollRankings(tries) {
       loadRankings().then(function (n) {
+        if (tries === 10) {
+          if (state.mode === 'reco' && n === 0) state.mode = 'all';
+          load();
+        }
         if (n === 0 && tries > 0) setTimeout(function () { pollRankings(tries - 1); }, 12000);
       });
     })(10);
     checkAuth();
-    load();
     // 未登录时轮询登录状态；登录层打开时加速到 2.5s，便于扫码/输码后立即进入。
     // 首次 300ms 就跑一次：页面初始化时登录层还没自动弹出（loginOpen=false），
     // 若按 15s 起算，用户要干等十几秒才能看到二维码/验证码提示。

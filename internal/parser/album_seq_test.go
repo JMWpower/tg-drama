@@ -34,3 +34,21 @@ func TestAlbumSharedRangeStillSequential(t *testing.T) {
 		}
 	}
 }
+
+// 逗号并列的多集声明（「第16集，第17集」）同样是范围：共享 caption 的
+// 相册按组内序号分集，两个视频分别落到 16、17 集，而不是都算成第 16 集。
+func TestAlbumSharedCommaListRange(t *testing.T) {
+	r := NewAlbumResolver()
+	p, err := New().Parse("动漫短剧：死灵法师！我即是天灾 (2026) 第16集，第17集", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.EpisodeNo != 16 || p.EpEnd != 17 {
+		t.Fatalf("集号 = %d-%d，期望 16-17", p.EpisodeNo, p.EpEnd)
+	}
+	for pos, want := range map[int]int{0: 16, 1: 17} {
+		if got := r.Resolve(7, 888, p, true, "", pos); got != want {
+			t.Errorf("pos %d: got %d, want %d", pos, got, want)
+		}
+	}
+}

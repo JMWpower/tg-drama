@@ -57,6 +57,10 @@ type Service struct {
 	rules         *compiledRules
 	rulesSig      string
 	rulesProblems []string
+
+	// 搜索站点的根地址覆盖（key → base URL），测试时用
+	// SetSearchBaseURL 指到本地服务器；生产上为空，用默认域名。
+	searchBaseURLs map[string]string
 }
 
 // New 创建服务。enabledKeys 为空表示启用全部来源。

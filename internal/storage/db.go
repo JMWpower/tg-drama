@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -15,6 +16,12 @@ type DB struct {
 	// baseDir 是数据库所在目录（data/）。清理频道数据时只删这个目录下的缓存文件，
 	// 防止副本库（调试用）里的路径指向正式库的文件被误删。
 	baseDir string
+	// tagsMu/tagsVer/tagsCache：ListTags 的内存缓存。标签只在同步/重建后变，
+	// VersionTag（剧数/集数/更新时间/收藏数/启用频道指纹）没变时直接返回缓存，
+	// 不再每请求跑一遍每行带子查询的聚合（约 93ms）。
+	tagsMu    sync.Mutex
+	tagsVer   string
+	tagsCache []*TagCount
 }
 
 // Open 打开数据库并完成建表与 PRAGMA 调优
@@ -94,6 +101,15 @@ func (d *DB) migrate() error {
 	_, _ = d.db.Exec(`ALTER TABLE chats ADD COLUMN last_top_id INTEGER NOT NULL DEFAULT 0`)
 	// 非短剧条目（泛分类词/拉群话术建的假剧）标记位：升级后由 RecomputeHiddenShows 填充
 	_, _ = d.db.Exec(`ALTER TABLE shows ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0`)
+	// 剧名可信度（0–100）与手动匹配状态：'' 未处理 / 'pending' 待手动匹配 /
+	// 'confirmed' 用户确认无误（不再自动入队）/ 'dismissed' 用户判定为垃圾（不再自动入队）
+	_, _ = d.db.Exec(`ALTER TABLE shows ADD COLUMN confidence INTEGER NOT NULL DEFAULT 100`)
+	_, _ = d.db.Exec(`ALTER TABLE shows ADD COLUMN review_state TEXT NOT NULL DEFAULT ''`)
+	// 站点搜索匹配的建议：suggestion 是站点上找到的疑似正确名，
+	// suggestion_score 是它的相似度（0–1）。搜索是联网操作很慢，
+	// 结果持久化在库里，设置页直接读，不用每次都重新搜。
+	_, _ = d.db.Exec(`ALTER TABLE shows ADD COLUMN suggestion TEXT NOT NULL DEFAULT ''`)
+	_, _ = d.db.Exec(`ALTER TABLE shows ADD COLUMN suggestion_score REAL NOT NULL DEFAULT 0`)
 	// 收藏的「追剧基线」：老库没有这一列，补上后按当前最新集初始化一次，
 	// 否则收藏时早已存在的集会全被当成更新推给用户。
 	_, _ = d.db.Exec(`ALTER TABLE favorites ADD COLUMN base_ep INTEGER NOT NULL DEFAULT 0`)
@@ -107,9 +123,17 @@ func (d *DB) migrate() error {
 	_, _ = d.db.Exec(`ALTER TABLE sources ADD COLUMN variants_checked INTEGER NOT NULL DEFAULT 0`)
 	// 副文档的编码（h264/h265/av1）：浏览器对 HEVC 支持不稳定，同清晰度优先给 h264。
 	_, _ = d.db.Exec(`ALTER TABLE source_variants ADD COLUMN codec TEXT NOT NULL DEFAULT ''`)
+	// 合并集：单个视频覆盖多集时 episode_end 记末集号（0 表示未设置，即单集）。
+	// 老库补列后按单集回填一次。
+	_, _ = d.db.Exec(`ALTER TABLE episodes ADD COLUMN episode_end INTEGER NOT NULL DEFAULT 0`)
+	if v, ok, _ := d.GetKV("episode_end_v1"); !ok || v != "1" {
+		if _, err := d.db.Exec(`UPDATE episodes SET episode_end = episode_no WHERE episode_end = 0`); err == nil {
+			_ = d.SetKV("episode_end_v1", "1")
+		}
+	}
 	if v, ok, _ := d.GetKV("fav_base_ep_v1"); !ok || v != "1" {
 		if _, err := d.db.Exec(`UPDATE favorites SET base_ep = COALESCE((
-	SELECT MAX(e.episode_no) FROM episodes e
+	SELECT MAX(MAX(e.episode_end, e.episode_no)) FROM episodes e
 	WHERE e.show_id = favorites.show_id AND e.episode_no >= 1
 	  AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id)), 0)
 WHERE base_ep = 0`); err == nil {
@@ -128,14 +152,18 @@ WHERE base_ep = 0`); err == nil {
 	}
 	// 同一条视频（chat_id + message_id）只应有一条来源；早期补全会把已经入库的
 	// 消息再插一次（segment_index 递增），详情页选集里同一集会出现两份，这里清理。
+	// 先清变体：source_variants.source_id 没有 ON DELETE CASCADE，
+	// 直接删来源会触发外键约束失败（重建删垃圾来源时在真实库上失败过）。
 	if v, ok, _ := d.GetKV("src_dedup_v1"); !ok || v != "1" {
-		if _, err := d.db.Exec(`DELETE FROM sources
-	WHERE id NOT IN (SELECT MIN(id) FROM sources GROUP BY chat_id, message_id)
+		dedupCond := `id NOT IN (SELECT MIN(id) FROM sources GROUP BY chat_id, message_id)
 	  AND EXISTS (SELECT 1 FROM sources s2
 	              WHERE s2.chat_id = sources.chat_id
 	                AND s2.message_id = sources.message_id
-	                AND s2.episode_id = sources.episode_id)`); err == nil {
-			_ = d.SetKV("src_dedup_v1", "1")
+	                AND s2.episode_id = sources.episode_id)`
+		if _, verr := d.db.Exec(`DELETE FROM source_variants WHERE source_id IN (SELECT id FROM sources WHERE ` + dedupCond + `)`); verr == nil {
+			if _, err := d.db.Exec(`DELETE FROM sources WHERE ` + dedupCond); err == nil {
+				_ = d.SetKV("src_dedup_v1", "1")
+			}
 		}
 	}
 	return nil
@@ -216,13 +244,18 @@ CREATE TABLE IF NOT EXISTS shows (
     status      TEXT NOT NULL DEFAULT '连载中',
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
-    hidden      INTEGER NOT NULL DEFAULT 0
+    hidden      INTEGER NOT NULL DEFAULT 0,
+    confidence  INTEGER NOT NULL DEFAULT 100,
+    review_state TEXT NOT NULL DEFAULT '',
+    suggestion  TEXT NOT NULL DEFAULT '',
+    suggestion_score REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS episodes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     show_id     INTEGER NOT NULL,
     episode_no  INTEGER NOT NULL,
+    episode_end INTEGER NOT NULL DEFAULT 0,
     title       TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
@@ -261,6 +294,17 @@ CREATE TABLE IF NOT EXISTS sources (
 CREATE TABLE IF NOT EXISTS tags (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE
+);
+
+-- show_aliases 手动合并留下的别名：旧剧名（归一化）→ 合并后的目标剧。
+-- 入库（UpsertShow）与重建遇到别名剧名时直接归到目标剧，不再新建分剧；
+-- 目标剧被删时别名失效，查到就删掉并走正常建剧。
+CREATE TABLE IF NOT EXISTS show_aliases (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias_norm     TEXT NOT NULL UNIQUE,
+    alias_name     TEXT NOT NULL DEFAULT '',
+    target_show_id INTEGER NOT NULL,
+    created_at     INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS show_tags (

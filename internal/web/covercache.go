@@ -2,12 +2,14 @@ package web
 
 import (
 	"container/list"
+	"context"
 	"fmt"
 	"hash/fnv"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"tgdrama/internal/storage"
@@ -90,11 +92,45 @@ func (s *Server) serveCover(w http.ResponseWriter, r *http.Request, show *storag
 	if s.svc != nil && show != nil {
 		s.svc.RequeueCover(id)
 	}
+	// 榜单封面兜底：Telegram 那边（海报/缩略图）补不到时，
+	// 再试榜单站点的海报——下载回来落盘，下次请求就是真封面了。
+	s.fetchBoardCover(id)
 	name := ""
 	if show != nil {
 		name = show.Name
 	}
 	s.servePlaceholder(w, r, name, id, "covers")
+}
+
+// fetchBoardCover 榜单封面兜底下载：本地没有封面时，把该剧在榜单里的
+// 海报下回来当封面。异步做（这次请求先回占位图），同一部剧 1 小时内只试一次。
+func (s *Server) fetchBoardCover(id int64) {
+	if s.rank == nil || s.svc == nil || id <= 0 {
+		return
+	}
+	dir := s.svc.CoverDir()
+	if dir == "" {
+		return
+	}
+	s.boardCoverMu.Lock()
+	if at, ok := s.boardCoverTry[id]; ok && time.Since(at) < time.Hour {
+		s.boardCoverMu.Unlock()
+		return
+	}
+	if s.boardCoverTry == nil {
+		s.boardCoverTry = map[int64]time.Time{}
+	}
+	s.boardCoverTry[id] = time.Now()
+	s.boardCoverMu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		path, ok := s.rank.DownloadBoardCover(ctx, id, dir)
+		if !ok {
+			return
+		}
+		_ = s.store.SetShowCover(id, path)
+	}()
 }
 
 // servePhoto 发剧集预览图：真实图片转 WebP；缓存文件丢了就发占位图，不返回破图。

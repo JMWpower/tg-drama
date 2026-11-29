@@ -24,6 +24,13 @@ func nameRepairFixture(t *testing.T, ddl string) (string, *sql.DB) {
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
+	// 临时库不讲究落盘耐久：默认 synchronous=FULL 时建表 DDL 与每条种子
+	// 插入各自 fsync 一次，在这台机器上每条约 70ms，一个 fixture 就要 3 秒，
+	// storage 整组测试因此跑了 160 秒。关掉同步只影响这个临时连接，
+	// 审计/合并走 openNameDatabase 自己的连接，不受影响。
+	if _, err := db.Exec(`PRAGMA synchronous = OFF`); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { db.Close() })
 	if ddl == "" {
 		ddl = schemaSQL

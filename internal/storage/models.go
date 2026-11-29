@@ -33,24 +33,31 @@ type Show struct {
 	Updates   int   `json:"updates"`
 	CreatedAt int64 `json:"created_at"`
 	UpdatedAt int64 `json:"updated_at"`
+	// Confidence 剧名可信度 0–100（见 parser.NameConfidence）。
+	Confidence int `json:"confidence"`
+	// ReviewState 手动匹配状态：'' 未处理 / 'pending' 待手动匹配 /
+	// 'confirmed' 用户确认无误 / 'dismissed' 用户判定为垃圾。
+	ReviewState string `json:"review_state"`
 }
 
-// Episode 剧集
+// Episode 剧集；EpisodeEnd 是该集覆盖的末集号（单视频覆盖多集时大于
+// EpisodeNo，前端显示为合并集「16/17」，点播该视频；平时等于 EpisodeNo）。
 type Episode struct {
-	ID        int64  `json:"id"`
-	ShowID    int64  `json:"show_id"`
-	EpisodeNo int    `json:"episode_no"`
-	Title     string `json:"title"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID         int64  `json:"id"`
+	ShowID     int64  `json:"show_id"`
+	EpisodeNo  int    `json:"episode_no"`
+	EpisodeEnd int    `json:"episode_end"`
+	Title      string `json:"title"`
+	CreatedAt  int64  `json:"created_at"`
+	UpdatedAt  int64  `json:"updated_at"`
 }
 
 // Source 线路来源（某频道中的某一段视频文件）
 type Source struct {
-	ID            int64   `json:"id"`
-	EpisodeID     int64   `json:"-"`
-	ChatID        int64   `json:"chat_id"`
-	ChatName      string  `json:"chat_name"`
+	ID        int64  `json:"id"`
+	EpisodeID int64  `json:"-"`
+	ChatID    int64  `json:"chat_id"`
+	ChatName  string `json:"chat_name"`
 	// ChatUsername 频道公开用户名（公开频道才有）：网页版直链播放用它
 	ChatUsername  string  `json:"chat_username,omitempty"`
 	MessageID     int     `json:"message_id"`
@@ -108,26 +115,28 @@ type TagCount struct {
 
 // WatchProgress 某集的观看进度（history 表一行）
 type WatchProgress struct {
-	EpisodeID int64   `json:"episode_id"`
-	ShowID    int64   `json:"show_id"`
-	EpisodeNo int     `json:"episode_no"`
-	Position  float64 `json:"position"` // 已看到第几秒
-	Duration  float64 `json:"duration"` // 总时长（秒），未知为 0
-	Finished  bool    `json:"finished"`
-	Progress  float64 `json:"progress"` // 0-1，前端画进度条
-	UpdatedAt int64   `json:"updated_at"`
+	EpisodeID  int64   `json:"episode_id"`
+	ShowID     int64   `json:"show_id"`
+	EpisodeNo  int     `json:"episode_no"`
+	EpisodeEnd int     `json:"episode_end"` // 合并集的末集号（单集时等于 EpisodeNo）
+	Position   float64 `json:"position"`    // 已看到第几秒
+	Duration   float64 `json:"duration"`    // 总时长（秒），未知为 0
+	Finished   bool    `json:"finished"`
+	Progress   float64 `json:"progress"` // 0-1，前端画进度条
+	UpdatedAt  int64   `json:"updated_at"`
 }
 
 // HistoryItem 观看历史（按剧聚合后的「继续观看」条目）
 type HistoryItem struct {
-	EpisodeID int64   `json:"episode_id"`
-	ShowID    int64   `json:"show_id"`
-	ShowName  string  `json:"show_name"`
-	CoverPath string  `json:"cover_path"`
-	EpisodeNo int     `json:"episode_no"`
-	Position  float64 `json:"position"`
-	Duration  float64 `json:"duration"`
-	Finished  bool    `json:"finished"`
-	Progress  float64 `json:"progress"`
-	UpdatedAt int64   `json:"updated_at"`
+	EpisodeID  int64   `json:"episode_id"`
+	ShowID     int64   `json:"show_id"`
+	ShowName   string  `json:"show_name"`
+	CoverPath  string  `json:"cover_path"`
+	EpisodeNo  int     `json:"episode_no"`
+	EpisodeEnd int     `json:"episode_end"` // 合并集的末集号（单集时等于 EpisodeNo）
+	Position   float64 `json:"position"`
+	Duration   float64 `json:"duration"`
+	Finished   bool    `json:"finished"`
+	Progress   float64 `json:"progress"`
+	UpdatedAt  int64   `json:"updated_at"`
 }

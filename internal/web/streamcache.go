@@ -42,10 +42,25 @@ type chunkResult struct {
 	err  error
 }
 
+// streamMaxConcurrent 同一时刻最多几个 upload.getFile 在飞（全局信号量容量）。
+// 借鉴 Nekogram/Telegram 官方客户端 FileLoadOperation 的做法：同一文件
+// 多路并发取块（官方默认 4 路；Nekogram 的下载加速档是 8 路 512KB、
+// 12 路 1MB）。之前这里是 1（串行），每块都要等一个完整往返才取下一块，
+// 高 RTT 下带宽用不满；4 路是官方客户端都在用的安全值，FLOOD_WAIT
+// 仍由现有逻辑处理（503 + Retry-After，前端倒计时）。
+const streamMaxConcurrent = 4
+
+// streamPrefetchAhead 播放时往前预取几块（不含正在写的那块）：
+// 预取 3 块 + 主循环 1 块 = 最多 4 路并发，与信号量容量对齐。
+// 预取走同一信号量，重复的块由 inflight 合并，不会重复发请求。
+const streamPrefetchAhead = 3
+
 // streamCache 在线播放的块缓存：
 //   - LRU 限制内存占用，拖动进度条回到已看过的位置时直接命中；
 //   - 同一块正在读取时其他请求等待同一个结果，避免重复消耗 Telegram 连接；
-//   - 全局信号量固定为 1：任何时刻最多只有一个 upload.getFile 在飞，避免 TG Web 端风控限流。
+//   - 全局信号量容量为 streamMaxConcurrent：任何时刻最多
+//     streamMaxConcurrent 个 upload.getFile 在飞（Nekogram/官方做法），
+//     播放块优先（主循环取当前块），预取只填空闲的路。
 type streamCache struct {
 	chunkSize int64
 	maxBytes  int64
@@ -74,8 +89,9 @@ func newStreamCache(chunkSize, maxBytes int64) *streamCache {
 		items:         make(map[chunkKey]*list.Element),
 		inflight:      make(map[chunkKey]*chunkCall),
 		pinnedSources: make(map[sourceDocKey]struct{}),
-		// 单线程：并发播放/拖动也排队，绝不同时向 Telegram 发多个块请求
-		sem: make(chan struct{}, 1),
+		// 多路并发（Nekogram/官方做法）：同一文件最多 streamMaxConcurrent
+		// 个 upload.getFile 在飞，取块 RTT 重叠起来。
+		sem: make(chan struct{}, streamMaxConcurrent),
 	}
 }
 
@@ -257,8 +273,13 @@ func (c *streamCache) fetch(ctx context.Context, k chunkKey, fn func(context.Con
 
 	select {
 	case c.sem <- struct{}{}:
+		// 已拿到信号量：后续所有返回路径都必须归还一次。
+		// 注意：releaseSem 只做「归还已拿到的令牌」——在拿到之前
+		// 绝不能调用它，否则会偷走另一个正在播放的请求的令牌，
+		// 那个请求的归还又会永远阻塞，信号量就被卡死。
 	case <-ctx.Done():
-		c.releaseSem(call)
+		// 还没拿到信号量就被取消：没有可归还的令牌，
+		// 直接清理 inflight 槽位即可，不要调用 releaseSem。
 		c.finish(k, call, nil, ctx.Err())
 		return nil, ctx.Err()
 	}

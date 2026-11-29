@@ -23,6 +23,10 @@ func upsertShow(q execQuerier, name, normName string) (id int64, inserted bool, 
 			name, nowUnix(), existing)
 		return existing, false, err
 	case errors.Is(err, sql.ErrNoRows):
+		// 别名：这个剧名以前手动合并过，直接归到目标剧，不再新建分剧。
+		if targetID, ok := resolveAlias(q, normName); ok {
+			return targetID, false, nil
+		}
 		res, ierr := q.Exec(`
 INSERT INTO shows (name, norm_name, status, created_at, updated_at)
 VALUES (?, ?, '连载中', ?, ?)`, name, normName, nowUnix(), nowUnix())
@@ -34,6 +38,88 @@ VALUES (?, ?, '连载中', ?, ?)`, name, normName, nowUnix(), nowUnix())
 	default:
 		return 0, false, err
 	}
+}
+
+// resolveAlias 查别名表：norm 是手动合并留下的旧剧名时返回目标剧 ID。
+// 目标剧已不存在时删掉失效别名，返回 ok=false 走正常建剧。
+func resolveAlias(q execQuerier, norm string) (targetID int64, ok bool) {
+	var tid int64
+	if err := q.QueryRow(`SELECT target_show_id FROM show_aliases WHERE alias_norm = ?`, norm).Scan(&tid); err != nil {
+		return 0, false
+	}
+	var exists int64
+	if err := q.QueryRow(`SELECT id FROM shows WHERE id = ?`, tid).Scan(&exists); err != nil {
+		_, _ = q.Exec(`DELETE FROM show_aliases WHERE alias_norm = ?`, norm)
+		return 0, false
+	}
+	return tid, true
+}
+
+// ShowAlias 一条手动合并留下的别名记录。
+type ShowAlias struct {
+	ID           int64  `json:"id"`
+	AliasNorm    string `json:"alias_norm"`
+	AliasName    string `json:"alias_name"`
+	TargetShowID int64  `json:"target_show_id"`
+	TargetName   string `json:"target_name"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+// SetShowAlias 记一条别名（旧剧名 → 目标剧），已存在时更新目标。
+func (d *DB) SetShowAlias(aliasNorm, aliasName string, targetShowID int64) error {
+	_, err := d.db.Exec(`
+INSERT INTO show_aliases (alias_norm, alias_name, target_show_id, created_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(alias_norm) DO UPDATE SET alias_name = excluded.alias_name, target_show_id = excluded.target_show_id`,
+		aliasNorm, aliasName, targetShowID, nowUnix())
+	return err
+}
+
+func setShowAlias(q execQuerier, aliasNorm, aliasName string, targetShowID int64) error {
+	// 离线合并工具直接开库文件（不走 Open/migrate），旧库可能还没有这张表：
+	// 用到时现建，保证合并在任何库文件上都能记别名。
+	if _, err := q.Exec(`CREATE TABLE IF NOT EXISTS show_aliases (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias_norm     TEXT NOT NULL UNIQUE,
+    alias_name     TEXT NOT NULL DEFAULT '',
+    target_show_id INTEGER NOT NULL,
+    created_at     INTEGER NOT NULL
+)`); err != nil {
+		return err
+	}
+	_, err := q.Exec(`
+INSERT INTO show_aliases (alias_norm, alias_name, target_show_id, created_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(alias_norm) DO UPDATE SET alias_name = excluded.alias_name, target_show_id = excluded.target_show_id`,
+		aliasNorm, aliasName, targetShowID, nowUnix())
+	return err
+}
+
+// ListAliases 列出全部别名（按创建时间倒序）。
+func (d *DB) ListAliases() ([]ShowAlias, error) {
+	rows, err := d.db.Query(`
+SELECT a.id, a.alias_norm, a.alias_name, a.target_show_id, COALESCE(s.name, ''), a.created_at
+FROM show_aliases a LEFT JOIN shows s ON s.id = a.target_show_id
+ORDER BY a.created_at DESC, a.id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ShowAlias
+	for rows.Next() {
+		var a ShowAlias
+		if err := rows.Scan(&a.ID, &a.AliasNorm, &a.AliasName, &a.TargetShowID, &a.TargetName, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// DeleteAlias 删一条别名（之后同名来源会重新建剧）。
+func (d *DB) DeleteAlias(id int64) error {
+	_, err := d.db.Exec(`DELETE FROM show_aliases WHERE id = ?`, id)
+	return err
 }
 
 // FindShowByNorm 按归一化剧名查已有短剧的展示名（#标签归属用）
@@ -75,6 +161,12 @@ func (d *DB) MoveSource(srcID, episodeID int64) error {
 func (d *DB) FindShowByNorm(norm string) (name string, ok bool, err error) {
 	err = d.db.QueryRow(`SELECT name FROM shows WHERE norm_name = ?`, norm).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
+		// 别名剧名也归到目标剧（标签归属用）。
+		if targetID, aok := resolveAlias(d.db, norm); aok {
+			if err := d.db.QueryRow(`SELECT name FROM shows WHERE id = ?`, targetID).Scan(&name); err == nil {
+				return name, true, nil
+			}
+		}
 		return "", false, nil
 	}
 	if err != nil {
@@ -104,19 +196,41 @@ type ShowDocAnchor struct {
 
 // GetShowDocAnchor 取该短剧任一来源消息的定位，用于 file_reference 过期后重新拉消息
 func (d *DB) GetShowDocAnchor(showID int64) (ShowDocAnchor, bool, error) {
-	var a ShowDocAnchor
-	err := d.db.QueryRow(`
+	anchors, err := d.ListShowDocAnchors(showID, 1)
+	if err != nil {
+		return ShowDocAnchor{}, false, err
+	}
+	if len(anchors) == 0 {
+		return ShowDocAnchor{}, false, nil
+	}
+	return anchors[0], true, nil
+}
+
+// ListShowDocAnchors 取该短剧的若干来源消息定位（按入库顺序）。
+// 封面回填时第一条视频没有缩略图很常见——换一条同剧视频再试，
+// 成功率比只盯着第一条高得多；limit <= 0 时默认 3 条。
+func (d *DB) ListShowDocAnchors(showID int64, limit int) ([]ShowDocAnchor, error) {
+	if limit <= 0 {
+		limit = 3
+	}
+	rows, err := d.db.Query(`
 SELECT s.chat_id, s.message_id FROM sources s
 JOIN episodes e ON e.id = s.episode_id
 WHERE e.show_id = ?
-ORDER BY s.id LIMIT 1`, showID).Scan(&a.ChatPK, &a.MessageID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return a, false, nil
-	}
+ORDER BY s.id LIMIT ?`, showID, limit)
 	if err != nil {
-		return a, false, err
+		return nil, err
 	}
-	return a, true, nil
+	defer rows.Close()
+	var out []ShowDocAnchor
+	for rows.Next() {
+		var a ShowDocAnchor
+		if err := rows.Scan(&a.ChatPK, &a.MessageID); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // 集数统计口径（修复虚高/漏算的核心）：
@@ -135,11 +249,11 @@ const liveSrcCond = `
 
 const showBaseColumns = `
        s.id, s.name, s.norm_name, s.cover_path, s.intro, s.status,
-       s.created_at, s.updated_at,
+       s.created_at, s.updated_at, s.confidence, s.review_state,
        (SELECT COUNT(DISTINCT e.episode_no) FROM episodes e
         WHERE e.show_id = s.id AND e.episode_no >= 1
           AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id` + liveSrcCond + `)) AS ep_count,
-       (SELECT COALESCE(MAX(e.episode_no), 0) FROM episodes e
+       (SELECT COALESCE(MAX(MAX(e.episode_end, e.episode_no)), 0) FROM episodes e
         WHERE e.show_id = s.id AND e.episode_no >= 1
           AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id` + liveSrcCond + `)) AS ep_latest`
 
@@ -158,8 +272,10 @@ const playableCond = `
 // playableShowWhere 列表用的条件：可播且未隐藏。
 // hidden = 1 的是被判定为「不是短剧」的条目（泛分类词/拉群话术建的假剧/无法识别的单集），
 // 数据保留但不再出现在列表，规则调整后重新评估即可恢复。
+// review_state = 'pending' 的是可信度低、尚未手动匹配的剧名：
+// 除搜索（searchShowWhere 不看它）外其余地方暂时不显示，匹配/确认后恢复。
 const playableShowWhere = `
-WHERE s.hidden = 0 AND ` + playableCond
+WHERE s.hidden = 0 AND s.review_state <> 'pending' AND ` + playableCond
 
 // searchShowWhere 搜索与详情用的条件：只要可播就行，不看 hidden——
 // 「无法识别的单集」按需求只是从列表里摘掉，搜索仍要能找到并打开详情。
@@ -181,7 +297,7 @@ const listShowWhere = playableShowWhere + singleNoCoverCond
 func scanShow(r rowScanner) (*Show, error) {
 	var s Show
 	if err := r.Scan(&s.ID, &s.Name, &s.NormName, &s.CoverPath, &s.Intro, &s.Status,
-		&s.CreatedAt, &s.UpdatedAt, &s.EpCount, &s.EpLatest); err != nil {
+		&s.CreatedAt, &s.UpdatedAt, &s.Confidence, &s.ReviewState, &s.EpCount, &s.EpLatest); err != nil {
 		return nil, err
 	}
 	s.Tags = []string{}
@@ -237,18 +353,13 @@ JOIN tags t ON t.id = st.tag_id`+listShowWhere+`
 	return d.collectShows(rows)
 }
 
-// SearchShows 本地数据库实时搜索，不访问 Telegram
-func (d *DB) SearchShows(keyword string, limit int) ([]*Show, error) {
-	rows, err := d.db.Query(showSelectSQL+searchShowWhere+`
-  AND s.name LIKE ?
-ORDER BY s.updated_at DESC LIMIT ?`, "%"+keyword+"%", limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return d.collectShows(rows)
+// escapeLike 转义 LIKE 通配符：搜 "%" 或 "_" 时旧实现会匹配全库 / 任意单字。
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
+// SearchShows 见 search.go：SQL 精确匹配 + 拼音/模糊匹配补齐。
 // collectShows 收集短剧列表并批量填充标签。
 // 注意：必须先读完并关闭外层结果集，再执行标签查询——
 // 连接池只有 1 个连接，嵌套查询会互相等锁导致死锁。
@@ -270,36 +381,57 @@ func (d *DB) collectShows(rows *sql.Rows) ([]*Show, error) {
 }
 
 // finishShows 批量填充标签（调用前外层结果集必须已读完，连接池只有 1 个连接）。
+//
+// 注意：ID 列表必须分批查（每批 200 个）。SQLite 对大 IN 列表的查询
+// 规划会断崖式变慢：实测 2281 个 ID 一次 IN 要 2~4 秒，而分 200 一批
+// 只要约 10 毫秒（小 IN 走覆盖索引，大 IN 退化成全表扫描）。
+// 这是推荐页每次切页签要 4 秒多的根因。
+const finishShowsBatchSize = 200
+
 func (d *DB) finishShows(out []*Show) ([]*Show, error) {
 	if len(out) == 0 {
 		return out, nil
 	}
-	args := make([]any, 0, len(out))
 	byID := make(map[int64]*Show, len(out))
 	for _, s := range out {
-		args = append(args, s.ID)
 		byID[s.ID] = s
 	}
-	tagRows, err := d.db.Query(`
+	for start := 0; start < len(out); start += finishShowsBatchSize {
+		end := start + finishShowsBatchSize
+		if end > len(out) {
+			end = len(out)
+		}
+		batch := out[start:end]
+		args := make([]any, 0, len(batch))
+		for _, s := range batch {
+			args = append(args, s.ID)
+		}
+		tagRows, err := d.db.Query(`
 SELECT st.show_id, t.name FROM show_tags st
 JOIN tags t ON t.id = st.tag_id
-WHERE st.show_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(out)), ",")+`)
+WHERE st.show_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")+`)
 ORDER BY t.name`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer tagRows.Close()
-	for tagRows.Next() {
-		var showID int64
-		var name string
-		if err := tagRows.Scan(&showID, &name); err != nil {
+		if err != nil {
 			return nil, err
 		}
-		if s := byID[showID]; s != nil {
-			s.Tags = append(s.Tags, name)
+		for tagRows.Next() {
+			var showID int64
+			var name string
+			if err := tagRows.Scan(&showID, &name); err != nil {
+				tagRows.Close()
+				return nil, err
+			}
+			if s := byID[showID]; s != nil {
+				s.Tags = append(s.Tags, name)
+			}
 		}
+		if err := tagRows.Err(); err != nil {
+			tagRows.Close()
+			return nil, err
+		}
+		tagRows.Close()
 	}
-	return out, tagRows.Err()
+	return out, nil
 }
 
 // CountShows 可播短剧总数（与列表口径一致，隐藏 0 可播的空壳条目）
@@ -324,22 +456,52 @@ JOIN tags t ON t.id = st.tag_id`+listShowWhere+`
 	return n, err
 }
 
-// UpsertEpisode 按剧ID+集号查找或新建剧集
+// UpsertEpisode 按剧ID+集号查找或新建剧集（单集，末集号等于集号）
 func (d *DB) UpsertEpisode(showID int64, episodeNo int) (int64, bool, error) {
 	return upsertEpisode(d.db, showID, episodeNo)
 }
 
-func upsertEpisode(q execQuerier, showID int64, episodeNo int) (id int64, inserted bool, err error) {
+func upsertEpisode(q execQuerier, showID int64, episodeNo int) (int64, bool, error) {
+	return upsertEpisodeRange(q, showID, episodeNo, episodeNo)
+}
+
+// UpsertEpisodeRange 按剧ID+集号查找或新建剧集，并记录该集覆盖的末集号。
+// 单个视频覆盖多集时（如文案「第16集，第17集」只有一个视频），episodeEnd >
+// episodeNo，前端显示为合并集「16/17」，点播该视频。
+// 末集号不会越过下一集（已有第17集时，16集的末集只能是16）；
+// 新建单集时，若已有剧集的覆盖范围包含该集，把它的末集收回该集之前。
+func (d *DB) UpsertEpisodeRange(showID int64, episodeNo, episodeEnd int) (int64, bool, error) {
+	return upsertEpisodeRange(d.db, showID, episodeNo, episodeEnd)
+}
+
+func upsertEpisodeRange(q execQuerier, showID int64, episodeNo, episodeEnd int) (id int64, inserted bool, err error) {
+	if episodeEnd < episodeNo {
+		episodeEnd = episodeNo
+	}
+	// 末集不能越过下一集
+	var next int64
+	if err := q.QueryRow(`SELECT COALESCE(MIN(episode_no), 0) FROM episodes WHERE show_id = ? AND episode_no > ?`,
+		showID, episodeNo).Scan(&next); err == nil && next > 0 && int64(episodeEnd) >= next {
+		episodeEnd = int(next) - 1
+	}
 	var existing int64
-	err = q.QueryRow(`SELECT id FROM episodes WHERE show_id = ? AND episode_no = ?`,
-		showID, episodeNo).Scan(&existing)
+	var existingEnd int
+	err = q.QueryRow(`SELECT id, MAX(episode_end, episode_no) FROM episodes WHERE show_id = ? AND episode_no = ?`,
+		showID, episodeNo).Scan(&existing, &existingEnd)
 	switch {
 	case err == nil:
+		if episodeEnd > existingEnd {
+			_, _ = q.Exec(`UPDATE episodes SET episode_end = ?, updated_at = ? WHERE id = ?`,
+				episodeEnd, nowUnix(), existing)
+		}
 		return existing, false, nil
 	case errors.Is(err, sql.ErrNoRows):
+		// 已有剧集的覆盖范围包含本集时，把它的末集收回本集之前
+		_, _ = q.Exec(`UPDATE episodes SET episode_end = ?, updated_at = ? WHERE show_id = ? AND episode_no < ? AND MAX(episode_end, episode_no) >= ?`,
+			episodeNo-1, nowUnix(), showID, episodeNo, episodeNo)
 		res, ierr := q.Exec(`
-INSERT INTO episodes (show_id, episode_no, created_at, updated_at)
-VALUES (?, ?, ?, ?)`, showID, episodeNo, nowUnix(), nowUnix())
+INSERT INTO episodes (show_id, episode_no, episode_end, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)`, showID, episodeNo, episodeEnd, nowUnix(), nowUnix())
 		if ierr != nil {
 			return 0, false, ierr
 		}
@@ -356,7 +518,7 @@ VALUES (?, ?, ?, ?)`, showID, episodeNo, nowUnix(), nowUnix())
 // 避免把空集/残留集、以及只剩关闭频道来源的集展示成选集入口）
 func (d *DB) ListEpisodes(showID int64) ([]*Episode, error) {
 	rows, err := d.db.Query(`
-SELECT id, show_id, episode_no, title, created_at, updated_at
+SELECT id, show_id, episode_no, MAX(episode_end, episode_no), title, created_at, updated_at
 FROM episodes
 WHERE show_id = ?
   AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = episodes.id`+liveSrcCond+`)
@@ -368,7 +530,7 @@ ORDER BY episode_no`, showID)
 	var out []*Episode
 	for rows.Next() {
 		var e Episode
-		if err := rows.Scan(&e.ID, &e.ShowID, &e.EpisodeNo, &e.Title, &e.CreatedAt, &e.UpdatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.ShowID, &e.EpisodeNo, &e.EpisodeEnd, &e.Title, &e.CreatedAt, &e.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &e)
@@ -376,12 +538,31 @@ ORDER BY episode_no`, showID)
 	return out, nil
 }
 
+// NextEpisode 返回同一部剧里集号最小的大于当前集的剧集（即「下一集」），
+// 没有下一集时返回 sql.ErrNoRows。只算有可播来源的集，与 ListEpisodes 口径一致。
+// 合并集按末集号算：看完 16/17 后下一集是 18，不是 17。
+func (d *DB) NextEpisode(id int64) (*Episode, error) {
+	var e Episode
+	err := d.db.QueryRow(`
+SELECT e.id, e.show_id, e.episode_no, MAX(e.episode_end, e.episode_no), e.title, e.created_at, e.updated_at
+FROM episodes e
+WHERE e.show_id = (SELECT show_id FROM episodes WHERE id = ?)
+  AND e.episode_no > (SELECT MAX(episode_end, episode_no) FROM episodes WHERE id = ?)
+  AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id`+liveSrcCond+`)
+ORDER BY e.episode_no LIMIT 1`, id, id).Scan(
+		&e.ID, &e.ShowID, &e.EpisodeNo, &e.EpisodeEnd, &e.Title, &e.CreatedAt, &e.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
 // GetEpisode 按主键查询剧集
 func (d *DB) GetEpisode(id int64) (*Episode, error) {
 	var e Episode
 	err := d.db.QueryRow(`
-SELECT id, show_id, episode_no, title, created_at, updated_at
-FROM episodes WHERE id = ?`, id).Scan(&e.ID, &e.ShowID, &e.EpisodeNo, &e.Title, &e.CreatedAt, &e.UpdatedAt)
+SELECT id, show_id, episode_no, MAX(episode_end, episode_no), title, created_at, updated_at
+FROM episodes WHERE id = ?`, id).Scan(&e.ID, &e.ShowID, &e.EpisodeNo, &e.EpisodeEnd, &e.Title, &e.CreatedAt, &e.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -588,23 +769,33 @@ func addShowTags(q execQuerier, showID int64, tags []string) error {
 	return nil
 }
 
-// ListTags 全部标签及对应短剧数量（只统计启用频道提供的来源）
+// ListTags 全部标签及对应短剧数量（只统计启用频道提供的来源）。
+// 结果按 VersionTag 缓存：内容没变时直接返回，不再每请求跑一遍聚合。
+// SQL 先用 CTE 把每部剧的可播集数算一次（而不是每行 show_tags 都跑一遍
+// 子查询），再按标签汇总——冷缓存时也比原来快约 4 倍。
 func (d *DB) ListTags() ([]*TagCount, error) {
+	ver := d.VersionTag()
+	d.tagsMu.Lock()
+	if d.tagsCache != nil && d.tagsVer == ver {
+		out := d.tagsCache
+		d.tagsMu.Unlock()
+		return out, nil
+	}
+	d.tagsMu.Unlock()
 	rows, err := d.db.Query(`
+WITH playable AS (
+  SELECT e.show_id, COUNT(DISTINCT e.episode_no) AS eps
+  FROM episodes e
+  WHERE e.episode_no >= 1
+    AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id` + liveSrcCond + `)
+  GROUP BY e.show_id
+)
 SELECT t.name, COUNT(st.show_id) AS n
 FROM tags t JOIN show_tags st ON st.tag_id = t.id
-WHERE EXISTS (
-    SELECT 1 FROM episodes e
-    WHERE e.show_id = st.show_id AND e.episode_no >= 1
-      AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id` + liveSrcCond + `)
-)
-  AND COALESCE((SELECT s2.hidden FROM shows s2 WHERE s2.id = st.show_id), 0) = 0
-  AND NOT (
-    COALESCE((SELECT s2.cover_path FROM shows s2 WHERE s2.id = st.show_id), '') = ''
-    AND (SELECT COUNT(DISTINCT e4.episode_no) FROM episodes e4
-         WHERE e4.show_id = st.show_id AND e4.episode_no >= 1
-           AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e4.id` + liveSrcCond + `)) = 1
-  )
+JOIN shows s ON s.id = st.show_id
+JOIN playable p ON p.show_id = st.show_id
+WHERE s.hidden = 0
+  AND NOT (COALESCE(s.cover_path, '') = '' AND p.eps = 1)
 GROUP BY t.id ORDER BY n DESC, t.name`)
 	if err != nil {
 		return nil, err
@@ -618,6 +809,13 @@ GROUP BY t.id ORDER BY n DESC, t.name`)
 		}
 		out = append(out, &tc)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	d.tagsMu.Lock()
+	d.tagsVer = ver
+	d.tagsCache = out
+	d.tagsMu.Unlock()
 	return out, nil
 }
 
@@ -749,14 +947,38 @@ func (d *DB) RecomputeHiddenShows() (int, error) {
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	// 「准确识别」= 来源文案里有可信剧名（《》/【】容器或 # 标签）且与当前剧名一致。
-	// 只有一集、又对不上任何可信剧名的，基本是从文件名/裸词硬猜出来的名字
-	// （偷窥4、竖屏、完整1…），先隐藏，搜索仍可查到。
-	titled, container, err := d.identifiedShows()
+	// 单集剧只需要查一次：原来 listNonDramaSingleShows 和
+	// listSingleEpisodeShows 是同一条关联查询跑两遍，这里一次取回 id+名字，
+	// 名字关键词那条规则在 Go 里筛。
+	oneEps, epNames, err := d.listSingleEpisodeShows()
 	if err != nil {
 		return 0, err
 	}
+	// 只有一集、名字又明显不是短剧（演唱会/福利/众筹/美图修图/宣发物料…）的条目，
+	// 用名字关键词单独拦一遍：这类名字提取不出「第几集」，和「正常短剧只发了一集」
+	// 的区别就在内容本身，不能靠集数一刀切。
+	for _, id := range oneEps {
+		if parser.IsNonDramaSingleName(epNames[id]) {
+			junk = append(junk, id)
+		}
+	}
 	social, err := d.listSocialOnlyShows()
+	if err != nil {
+		return 0, err
+	}
+	// 「准确识别」= 来源文案里有可信剧名（《》/【】容器或 # 标签）且与当前剧名一致。
+	// 只有一集、又对不上任何可信剧名的，基本是从文件名/裸词硬猜出来的名字
+	// （偷窥4、竖屏、完整1…），先隐藏，搜索仍可查到。
+	// titled 只在单集剧上查、container 只在社交搬运上查：只给这两批候选
+	// 剧解析文案，而不是全库每条 caption 都 Parse 一遍——这是重算里最贵的一步。
+	candidates := make(map[int64]bool, len(oneEps)+len(social))
+	for _, id := range oneEps {
+		candidates[id] = true
+	}
+	for _, id := range social {
+		candidates[id] = true
+	}
+	titled, container, err := d.identifiedShowsFor(candidates)
 	if err != nil {
 		return 0, err
 	}
@@ -767,18 +989,6 @@ func (d *DB) RecomputeHiddenShows() (int, error) {
 		if !container[id] {
 			junk = append(junk, id)
 		}
-	}
-	// 只有一集、名字又明显不是短剧（演唱会/福利/众筹/美图修图/宣发物料…）的条目，
-	// 用名字关键词单独拦一遍：这类名字提取不出「第几集」，和「正常短剧只发了一集」
-	// 的区别就在内容本身，不能靠集数一刀切。
-	singles, err := d.listNonDramaSingleShows()
-	if err != nil {
-		return 0, err
-	}
-	junk = append(junk, singles...)
-	oneEps, err := d.listSingleEpisodeShows()
-	if err != nil {
-		return 0, err
 	}
 	for _, id := range oneEps {
 		if !titled[id] {
@@ -797,7 +1007,9 @@ func (d *DB) RecomputeHiddenShows() (int, error) {
 		uniq = append(uniq, id)
 	}
 	junk = uniq
-	if _, err := d.db.Exec(`UPDATE shows SET hidden = 0 WHERE hidden <> 0`); err != nil {
+	// 用户在手动匹配里判为垃圾的（review_state='dismissed'）不参与重置：
+	// 否则下次启动会把它重新放回列表。
+	if _, err := d.db.Exec(`UPDATE shows SET hidden = 0 WHERE hidden <> 0 AND review_state <> 'dismissed'`); err != nil {
 		return 0, err
 	}
 	if len(junk) == 0 {
@@ -832,6 +1044,9 @@ func (d *DB) RecomputeHiddenShows() (int, error) {
 // 标记」，如果只在上次没被隐藏的剧里找，上次已经隐藏的那批就永远算不进来，
 // 结果下一次重算时它们会被解隐藏、重新出现在列表里——隐藏标记于是在两次启动
 // 之间来回跳（实测 133 → 120 → 133）。
+//
+// 单次聚合查询：原来是每部剧 3 个关联 EXISTS 子查询（每条都要扫一遍来源），
+// 现在按剧 GROUP BY 一次扫完，HAVING 里同时算「有搬运文案」和「没有正常文案」。
 func (d *DB) listSocialOnlyShows() ([]int64, error) {
 	conds := make([]string, 0, len(socialPostKeywords))
 	for _, k := range socialPostKeywords {
@@ -839,16 +1054,10 @@ func (d *DB) listSocialOnlyShows() ([]int64, error) {
 	}
 	like := "(" + strings.Join(conds, " OR ") + ")"
 	rows, err := d.db.Query(`
-SELECT s.id FROM shows s
-WHERE EXISTS (SELECT 1 FROM episodes e1 JOIN sources x1 ON x1.episode_id = e1.id
-              WHERE e1.show_id = s.id)
-  AND EXISTS (SELECT 1 FROM episodes e2
-              JOIN sources x ON x.episode_id = e2.id
-              WHERE e2.show_id = s.id AND ` + like + `)
-  AND NOT EXISTS (SELECT 1 FROM episodes e3
-                  JOIN sources y ON y.episode_id = e3.id
-                  WHERE e3.show_id = s.id AND y.caption <> '' AND NOT ` +
-		strings.ReplaceAll(like, "x.caption", "y.caption") + `)`)
+SELECT e.show_id FROM episodes e JOIN sources x ON x.episode_id = e.id
+GROUP BY e.show_id
+HAVING SUM(CASE WHEN ` + like + ` THEN 1 ELSE 0 END) > 0
+   AND SUM(CASE WHEN x.caption <> '' AND NOT ` + like + ` THEN 1 ELSE 0 END) = 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -864,77 +1073,65 @@ WHERE EXISTS (SELECT 1 FROM episodes e1 JOIN sources x1 ON x1.episode_id = e1.id
 	return out, rows.Err()
 }
 
-// listNonDramaSingleShows 找出「只有一集可播、名字明显不是短剧」的条目。
-// 判据只有名字关键词（演唱会/福利/众筹/美图视频消除/宣发/片花/漫展/街拍/vlog…），
-// 不看集数多少：正常的短剧只发一集也照样展示，演唱会、福利视频、修图工具这类才隐藏。
-func (d *DB) listNonDramaSingleShows() ([]int64, error) {
+// listSingleEpisodeShows 找出「只有一集可播」的条目 id（附名字，
+// 供「名字明显不是短剧」那条规则在 Go 里筛，免得同一条关联查询跑两遍）。
+// 这类条目里混着大量从文件名硬猜出来的名字，用户要求先隐藏、只留搜索可见。
+func (d *DB) listSingleEpisodeShows() ([]int64, map[int64]string, error) {
 	rows, err := d.db.Query(`
 SELECT s.id, s.name FROM shows s
 WHERE 1 = (SELECT COUNT(DISTINCT e.episode_no) FROM episodes e
            WHERE e.show_id = s.id AND e.episode_no >= 1
              AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id` + liveSrcCond + `))`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var out []int64
+	names := map[int64]string{}
 	for rows.Next() {
 		var (
 			id   int64
 			name string
 		)
 		if err := rows.Scan(&id, &name); err != nil {
-			return nil, err
-		}
-		if parser.IsNonDramaSingleName(name) {
-			out = append(out, id)
-		}
-	}
-	return out, rows.Err()
-}
-
-// listSingleEpisodeShows 找出「只有一集可播」的条目 id。
-// 这类条目里混着大量从文件名硬猜出来的名字，用户要求先隐藏、只留搜索可见。
-func (d *DB) listSingleEpisodeShows() ([]int64, error) {
-	rows, err := d.db.Query(`
-SELECT s.id FROM shows s
-WHERE 1 = (SELECT COUNT(DISTINCT e.episode_no) FROM episodes e
-           WHERE e.show_id = s.id AND e.episode_no >= 1
-             AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id` + liveSrcCond + `))`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, id)
+		names[id] = name
 	}
-	return out, rows.Err()
+	return out, names, rows.Err()
 }
 
-// identifiedShows 返回两组「来源文案里认出了剧名」的剧 id：
+// identifiedShowsFor 返回候选剧里「来源文案里认出了剧名」的两组 id：
 //   - titled：剧名来自《》/【】容器或 # 标签，且与当前剧名一致；
 //   - container：剧名只来自《》/【】容器（更严格，社交搬运筛查用）。
 //
 // 从文件名或正文裸词猜出来的名字两组里都没有。
-func (d *DB) identifiedShows() (titled, container map[int64]bool, err error) {
+// 只查候选剧（单集剧 + 社交搬运）：titled/container 在重算里只在这两批
+// 候选上用，全库每条 caption 都 Parse 一遍是重算最贵的部分。
+func (d *DB) identifiedShowsFor(ids map[int64]bool) (titled, container map[int64]bool, err error) {
+	titled = map[int64]bool{}
+	container = map[int64]bool{}
+	if len(ids) == 0 {
+		return titled, container, nil
+	}
+	args := make([]any, 0, len(ids))
+	placeholders := make([]string, 0, len(ids))
+	for id := range ids {
+		args = append(args, id)
+		placeholders = append(placeholders, "?")
+	}
 	rows, err := d.db.Query(`
 SELECT s.id, s.name, src.caption
 FROM shows s
 JOIN episodes e ON e.show_id = s.id
 JOIN sources src ON src.episode_id = e.id
-WHERE src.caption <> ''`)
+WHERE src.caption <> '' AND s.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	names := map[int64]string{}
-	titled = map[int64]bool{}
-	container = map[int64]bool{}
 	p := parser.New()
 	for rows.Next() {
 		var (

@@ -96,7 +96,11 @@ func (s *Service) joinOneChannel(ctx context.Context, username string) (bool, er
 		joined = true
 	}
 
-	// 频道信息入库并强制启用（停用过的推荐频道也一并恢复）
+	// 频道信息入库并强制启用（停用过的推荐频道也一并恢复）。
+	// 只有已存在记录的频道才是重新加入：清掉守卫状态（消息数检查免检），
+	// 免得守卫按旧证据立刻再关一次；全新加入的频道不调（成人门和消息数检查都应正常跑）。
+	old, _ := s.db.GetChatByTgID(peer.ID)
+	existed := old != nil
 	if _, uerr := s.db.UpsertChat(&storage.Chat{
 		TgChatID:   peer.ID,
 		AccessHash: peer.AccessHash,
@@ -109,6 +113,11 @@ func (s *Service) joinOneChannel(ctx context.Context, username string) (bool, er
 	}
 	if err := s.db.SetChatEnabled(peer.ID, true); err != nil {
 		return joined, err
+	}
+	// 重新加入即人工确认：清掉守卫状态（消息数检查免检），
+	// 免得守卫按旧证据立刻再关一次
+	if existed {
+		s.ResetGuard(peer.ID)
 	}
 	// 新加入/启用的频道立刻回填历史，首页马上有内容
 	s.KickChatSync(peer.ID)

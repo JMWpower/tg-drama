@@ -323,20 +323,25 @@ func (s *Server) streamTelegram(w http.ResponseWriter, r *http.Request, src *sto
 }
 
 // streamRange 按块序把 [firstIdx, lastIdx] 写入响应：顺序读取、顺序写出，
-// 写块的同时预读下一块（prefetchNext）。
-// Telegram Web 端对同一文件的并发 upload.getFile 既不会提速，又容易触发风控限流，
-// 因此有效并发仍为 1：预读协程占用同一个全局信号量，主循环到下一块时直接命中缓存。
-// 这把「取块 RTT」与「写块+浏览器消费」重叠起来，高 RTT 代理下连续播放不再逐块等往返。
+// 写块的同时预读后面几块（prefetchNext）。
+// 取块是多路并发的（Nekogram/官方做法：同一文件最多 4 个 upload.getFile
+// 在飞，取块 RTT 重叠起来）；写出仍是顺序的，浏览器按序收。
 // streamRange 把 [start, end] 按块写给浏览器：按字节驱动，
 // 每次取数完整落在单个 1MB 窗口内（官方硬性规则）。
-//   - 起点在块中间：先拉 ≤128KB 快启段（不入缓存）出画，再拉块内剩余段；
+//   - 起点在块中间：首段先拉 ≤128KB 快启段（不入缓存）出画，同一块的
+//     后续段一次拉完块内剩余（省请求，降限流风险）；
 //   - 块首起点：整块取（入内存+磁盘缓存），按需裁剪写入；
 //   - 已缓存的块直接从缓存写切片；
-//   - 写完当前块后预取下一块（有效并发仍为 1：预读占用同一全局信号量）。
+//   - 写完当前块后预取后面几块（多路并发：预取与主循环各占一路，
+//     最多 streamMaxConcurrent 路在飞）。
 func (s *Server) streamRange(ctx context.Context, w io.Writer, flusher http.Flusher,
 	st *streamState, size, start, end int64) error {
 
 	pos := start
+	// fastBlock 已做过快启（首段 128KB）的块序号：同一块内只快启一次，
+	// 之后直接拉块内剩余段（一次请求），不再逐段 128KB 切——
+	// 否则一次拖动/续播要发 ~7 个 upload.getFile，白白消耗限流额度。
+	fastBlock := int64(-1)
 	for pos <= end {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -411,10 +416,13 @@ func (s *Server) streamRange(ctx context.Context, w io.Writer, flusher http.Flus
 			continue
 		}
 
-		// 块中间起点：先拉 ≤128KB 快启段出画（不入缓存），再拉块内剩余段
+		// 块中间起点：首段先拉 ≤128KB 快启段出画（不入缓存），
+		// 同一块的后续段一次拉完块内剩余（≤~896KB，仍在单次 1MB 上限内），
+		// 不再逐段 128KB 切——省掉的都是实打实的 upload.getFile 请求。
 		piece := writeEnd - pos
-		if piece > streamFastStart {
+		if idx != fastBlock && piece > streamFastStart {
 			piece = streamFastStart
+			fastBlock = idx
 		}
 		var data []byte
 		var err error
@@ -450,26 +458,34 @@ func (s *Server) streamRange(ctx context.Context, w io.Writer, flusher http.Flus
 	return nil
 }
 
-// prefetchNext 预取下一块进缓存（内存+磁盘），让下一轮整块取直接命中。
+// prefetchNext 预取后面几块进缓存（内存+磁盘），让后续整块取直接命中。
 // 仅当已经写到当前块结尾（或接近结尾）时才发起——否则会插队到
 // 当前块剩余段的取数之前，反而拖慢出流。
+// 预取 streamPrefetchAhead 块（与主循环正在取的块一起，最多
+// streamMaxConcurrent 路并发，Nekogram/官方做法）；已缓存或正在取的
+// 块由 blockCached/inflight 去重，不会重复发请求。
 func (s *Server) prefetchNext(ctx context.Context, st *streamState, idx int64, size, pos, end int64) {
 	bEnd := s.blockEnd(idx)
 	if pos < bEnd && bEnd-pos > streamFastStart {
 		return // 当前块还剩很多没写：下一轮仍在本块内
 	}
-	next := idx + 1
-	if s.blockOffset(next) >= size || pos > end {
+	if pos > end {
 		return
 	}
-	if s.blockCached(st, next) {
-		return
+	for n := int64(1); n <= streamPrefetchAhead; n++ {
+		next := idx + n
+		if s.blockOffset(next) >= size {
+			return
+		}
+		if s.blockCached(st, next) {
+			continue
+		}
+		go func(n int64) {
+			pctx, cancel := context.WithTimeout(ctx, s.chunkOverallTimeout)
+			defer cancel()
+			_, _ = s.fetchWholeBlock(pctx, st, n)
+		}(next)
 	}
-	go func() {
-		pctx, cancel := context.WithTimeout(ctx, s.chunkOverallTimeout)
-		defer cancel()
-		_, _ = s.fetchWholeBlock(pctx, st, next)
-	}()
 }
 
 // blockCached 该块是否已在内存或磁盘缓存中（供快启/预读避免重复拉取）。

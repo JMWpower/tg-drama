@@ -35,10 +35,13 @@ func (s *Service) ingestPhoto(ctx context.Context, c *storage.Chat, msg *tg.Mess
 		// 还会把这部剧的 updated_at 顶到列表最前面。
 		if id, ok := s.showIDByNorm(parsed.NormName); ok {
 			showID = id
-		} else {
-			showID, _, _ = s.db.UpsertShow(parsed.ShowName, parsed.NormName)
-			s.rememberShowID(parsed.NormName, showID)
+		} else if msg.GroupedID != 0 {
+			showID = s.db.FindShowByGrouped(c.ID, msg.GroupedID)
 		}
+		// 注意：未知剧名时不要 UpsertShow——图片先到、视频未到时建剧，
+		// 会批量造出「持械入宋第一季」这种 0 集空壳（实测占库 58%）。
+		// show_photos.show_id 有外键约束，也不能记 show_id=0 的孤图，
+		// 这张海报只能丢弃；视频到了之后建剧，封面改由视频帧/占位图补。
 	} else if msg.GroupedID != 0 {
 		showID = s.db.FindShowByGrouped(c.ID, msg.GroupedID)
 	}

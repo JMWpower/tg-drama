@@ -39,11 +39,12 @@ func TestTrimEpisodeNoiseFromName(t *testing.T) {
 }
 
 // 标题与 #标签「互相包含」时（双重校验匹配），先采用更干净的标签名，
-// 即使正文用了《》容器。
+// 即使正文用了《》容器。但标签不能把容器标题里的季号/副标题砍掉：
+// 《秘密教学2》+#秘密教学 → 秘密教学第二季（季号是季数，不是尾数）。
 func TestDualCheckTagBeatsContainer(t *testing.T) {
 	p := New()
 	cases := []struct{ caption, want string }{
-		{"《秘密教学2》第5集 #秘密教学", "秘密教学"},
+		{"《秘密教学2》第5集 #秘密教学", "秘密教学第二季"},
 		{"【母上攻略】第5集 完整版 #母上攻略", "母上攻略"},
 	}
 	for _, c := range cases {

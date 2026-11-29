@@ -2,7 +2,10 @@
 package tgclient
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"net"
@@ -10,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,15 +88,20 @@ type Service struct {
 	parser   *parser.Parser
 	albums   *parser.AlbumResolver
 	queue    *download.Queue
-	client  *telegram.Client
-	opts    telegram.Options // 连接参数，断线重连时用它重建客户端
-	apiID   int              // 实际生效的 app id（配置提供，默认对齐 Telegram Desktop）
-	apiHash string           // 实际生效的 app hash，扫码/手机号登录必须与之保持一致
+	client   *telegram.Client
+	opts     telegram.Options // 连接参数，断线重连时用它重建客户端
+	apiID    int              // 实际生效的 app id（配置提供，默认对齐 Telegram Desktop）
+	apiHash  string           // 实际生效的 app hash，扫码/手机号登录必须与之保持一致
 	loggedIn qrlogin.LoggedIn // 手机端确认扫码后 TG 推送的 updateLoginToken 信号
 
 	mu         sync.Mutex
 	api        *tg.Client
 	authorized bool
+
+	// selfMu/selfID 当前登录账号的 Telegram user ID（缓存，退出登录时清掉）：
+	// 换号检测用——新账号登录时要提示加入之前账号已加入的短剧频道。
+	selfMu sync.Mutex
+	selfID int64
 
 	authMu  sync.Mutex
 	phase   string
@@ -126,6 +135,11 @@ type Service struct {
 	normNames map[string]string
 	normIDs   map[string]int64
 	albumMu   sync.Mutex
+	// 入库守卫：guardGateCheckedN/LabeledB 记每频道成人门已查条数与是否见过
+	// 带标签内容（kv 持久化，见 guard.go）。
+	guardMu           sync.Mutex
+	guardGateCheckedN map[int64]int
+	guardGateLabeledB map[int64]bool
 	// dialogsMu 防止「打开频道管理」连点或与启动同步同时拉对话列表，
 	// 同一时刻只允许一次 MessagesGetDialogs 全量翻页。
 	dialogsMu sync.Mutex
@@ -201,18 +215,20 @@ func New(cfg *config.Config, db *storage.DB) (*Service, error) {
 		phoneChan: make(chan string, 1),
 		codeChan:  make(chan string, 1),
 
-		loginMode:    ModeQR,
-		mediaCh:      make(chan mediaJob, mediaQueueSize),
-		coverPending: map[int64]bool{},
-		showWarm:     map[int64]time.Time{},
-		warmSem:      make(chan struct{}, warmConcurrency),
-		fillAt:       map[int64]time.Time{},
-		syncChats:    map[int64]bool{},
-		bgCtx:        bgCtx,
-		bgCancel:     bgCancel,
-		coverTry:     map[int64]time.Time{},
-		coverSem:     make(chan struct{}, coverConcurrency),
-		joinedVals:   map[int64]bool{},
+		loginMode:         ModeQR,
+		mediaCh:           make(chan mediaJob, mediaQueueSize),
+		coverPending:      map[int64]bool{},
+		showWarm:          map[int64]time.Time{},
+		warmSem:           make(chan struct{}, warmConcurrency),
+		fillAt:            map[int64]time.Time{},
+		syncChats:         map[int64]bool{},
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
+		coverTry:          map[int64]time.Time{},
+		coverSem:          make(chan struct{}, coverConcurrency),
+		joinedVals:        map[int64]bool{},
+		guardGateCheckedN: map[int64]int{},
+		guardGateLabeledB: map[int64]bool{},
 	}
 	s.queue = download.NewQueue(db, cfg)
 	s.restoreLoginMode()
@@ -259,6 +275,14 @@ func (s *Service) newClient() *telegram.Client {
 
 // Queue 暴露下载队列
 func (s *Service) Queue() *download.Queue { return s.queue }
+
+// CoverDir 封面文件目录（榜单封面兜底下载落盘用）
+func (s *Service) CoverDir() string {
+	if s == nil || s.cfg == nil {
+		return ""
+	}
+	return s.cfg.CoverDir()
+}
 
 // API 返回当前 RPC 客户端，未登录时为 nil
 func (s *Service) API() *tg.Client {
@@ -365,6 +389,9 @@ func (s *Service) Logout(ctx context.Context) error {
 	s.authorized = false
 	s.api = nil
 	s.mu.Unlock()
+	s.selfMu.Lock()
+	s.selfID = 0
+	s.selfMu.Unlock()
 	// 断开当前连接：Run 循环看到 restartReq 后跳过退避，立即以未登录状态重连
 	atomic.StoreInt32(&s.restartReq, 1)
 	s.mu.Lock()
@@ -475,6 +502,10 @@ func (s *Service) runOnce(ctx context.Context) error {
 		atomic.StoreInt32(&s.keyDead, 0)
 		s.setPhase(phaseAuthorized)
 
+		// 登录后后台预热 CDN DC 连接池：首播取块时直接命中缓存，
+		// 不用现建 CDN 连接做握手。
+		go s.warmupCDNs(ctx)
+
 		// 媒体协程池与下载队列只在第一次连上时启动：它们自己按任务调用
 		// s.API() 取当前连接，断线重连后无需重建，也就不会攒出多批协程。
 		s.mediaOnce.Do(func() {
@@ -489,17 +520,97 @@ func (s *Service) runOnce(ctx context.Context) error {
 	})
 }
 
-// proxyDialer 根据代理 URL 构造 SOCKS5 等拨号器
+// proxyDialer 根据代理 URL 构造拨号器：
+//   - socks5/socks5h：走 x/net/proxy；
+//   - http/https：HTTP CONNECT 隧道——x/net/proxy 不认 http scheme，而 raw MTProto
+//     又不能走代理的普通 HTTP 请求，只能用 CONNECT 把 TCP 透传过去。没有这条分支时，
+//     config 里配 http 代理会在启动时直接报 "proxy: unknown scheme: http"。
 func proxyDialer(proxyURL string) (xproxy.Dialer, error) {
 	u, err := url.Parse(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("解析代理地址失败: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https":
+		return newHTTPConnectDialer(u), nil
 	}
 	dialer, err := xproxy.FromURL(u, xproxy.Direct)
 	if err != nil {
 		return nil, fmt.Errorf("创建代理拨号器失败: %w", err)
 	}
 	return dialer, nil
+}
+
+// httpConnectDialer 通过 HTTP(S) 代理的 CONNECT 方法建立到目标地址的 TCP 隧道。
+// 只用于 raw MTProto 这类不能走 HTTP 语义的流量；WebSocket 主链路走 http.Transport
+// 的 Proxy（见 buildWebResolver），不经过这里。
+type httpConnectDialer struct {
+	proxyAddr string
+	useTLS    bool
+	auth      string // "Basic ..." 或 ""
+	forward   xproxy.Dialer
+}
+
+func newHTTPConnectDialer(u *url.URL) *httpConnectDialer {
+	d := &httpConnectDialer{proxyAddr: u.Host, forward: xproxy.Direct}
+	if u.Scheme == "https" {
+		d.useTLS = true
+	}
+	if u.User != nil {
+		pw, _ := u.User.Password()
+		d.auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+pw))
+	}
+	return d
+}
+
+func (d *httpConnectDialer) Dial(network, addr string) (net.Conn, error) {
+	if network != "tcp" {
+		return nil, fmt.Errorf("HTTP CONNECT 代理只支持 tcp，收到 %s", network)
+	}
+	conn, err := d.forward.Dial("tcp", d.proxyAddr)
+	if err != nil {
+		return nil, fmt.Errorf("连接代理 %s 失败: %w", d.proxyAddr, err)
+	}
+	if d.useTLS {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: strings.Split(d.proxyAddr, ":")[0]})
+		if err := tlsConn.Handshake(); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("与代理 %s 建立 TLS 失败: %w", d.proxyAddr, err)
+		}
+		conn = tlsConn
+	}
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
+	if d.auth != "" {
+		fmt.Fprintf(conn, "Proxy-Authorization: %s\r\n", d.auth)
+	}
+	fmt.Fprintf(conn, "\r\n")
+	// ReadResponse 可能把服务端紧跟在响应头后的数据也读进 bufio，
+	// 必须包一层把已缓冲的字节先吐出来，否则 MTProto 握手会丢字节。
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("代理 CONNECT %s 失败: %w", addr, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		conn.Close()
+		return nil, fmt.Errorf("代理拒绝 CONNECT %s：%s", addr, resp.Status)
+	}
+	return &bufferedConn{Conn: conn, r: br}, nil
+}
+
+// bufferedConn 在底层连接前先吐出 bufio 里已缓冲的字节。
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(b []byte) (int, error) {
+	if c.r.Buffered() > 0 {
+		return c.r.Read(b)
+	}
+	return c.Conn.Read(b)
 }
 
 // plainResolver 原生 TCP DC Resolver，可经代理。

@@ -42,8 +42,14 @@ func TestTitleEpisodeRangeFormats(t *testing.T) {
 func TestTitleNoiseKeepsMeaningfulEndings(t *testing.T) {
 	for _, name := range []string{"书香门第", "后会有期", "人生续集", "我爱我家第二季", "三体2", "1984", "Squid Game 2"} {
 		t.Run(name, func(t *testing.T) {
+			want := name
+			if name == "三体2" {
+				// 容器标题里粘着的季号是季数，转成「第X季」；数字本身不会
+				// 被当成集号剥掉（2026-11-27 真实库：儿媳觉醒2 是第二季）。
+				want = "三体第二季"
+			}
 			got, err := New().Parse("《"+name+"》 第3集", "")
-			if err != nil || got.ShowName != name {
+			if err != nil || got.ShowName != want {
 				t.Fatalf("Parse(%q) = %+v, %v", name, got, err)
 			}
 			if got := TrimNameNoise(name, false); got != name {

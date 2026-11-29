@@ -8,7 +8,6 @@ session.json
 
 # 编译产物
 /tgdrama
-tgdrama
 *.exe
 *.exe~
 dist/

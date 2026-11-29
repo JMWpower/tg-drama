@@ -157,3 +157,35 @@ func TestPurgeChatDataRemovesOnlyFilesUnderDataDir(t *testing.T) {
 		t.Fatalf("data 目录外的封面文件不能删: %v", err)
 	}
 }
+
+// PurgeChatData 清数据后要把同步断点归零：否则重开后补拉只取比 last_top_id
+// 更新的、回填只从 last_offset_id 往更旧扫，刚删掉的那段永远取不回来，
+// 频道重开后一直是空的（实测：删 4287 条后重开，两次同步都是 0 条）。
+func TestPurgeChatDataResetsSyncPoints(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer d.Close()
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := d.db.Exec(q, args...); err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+	}
+	mustExec(`INSERT INTO chats (id, tg_chat_id, name, enabled, created_at, last_top_id, last_offset_id) VALUES (1, 101, '频道', 1, 0, 7674, 3)`)
+	mustExec(`INSERT INTO shows (id, name, norm_name, created_at, updated_at) VALUES (1, '剧', '剧', 0, 0)`)
+	mustExec(`INSERT INTO episodes (id, show_id, episode_no, created_at, updated_at) VALUES (1, 1, 1, 0, 0)`)
+	mustExec(`INSERT INTO sources (id, episode_id, chat_id, message_id, created_at) VALUES (1, 1, 1, 10, 0)`)
+
+	if _, err := d.PurgeChatData(101); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	var top, off int64
+	if err := d.db.QueryRow(`SELECT last_top_id, last_offset_id FROM chats WHERE id = 1`).Scan(&top, &off); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if top != 0 || off != 0 {
+		t.Fatalf("同步断点没归零：last_top_id=%d last_offset_id=%d，期望都是 0", top, off)
+	}
+}

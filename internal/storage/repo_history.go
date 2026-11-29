@@ -39,6 +39,10 @@ func (d *DB) SaveHistory(episodeID int64, position, duration float64) error {
 	if duration < 0 {
 		duration = 0
 	}
+	// 进度不能超过总时长：旧实现原样入库，进度会超过 100%。
+	if duration > 0 && position > duration {
+		position = duration
+	}
 	finished := 0
 	if duration > 0 && position >= duration*0.95 {
 		finished = 1
@@ -49,7 +53,9 @@ VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(episode_id) DO UPDATE SET
     position   = excluded.position,
     duration   = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE history.duration END,
-    finished   = excluded.finished,
+    -- 本次上报没带总时长（duration=0）时 finished 算不出：保留旧值，
+    -- 否则一次不带时长的上报会把已看完的状态翻回未看完。
+    finished   = CASE WHEN excluded.duration > 0 THEN excluded.finished ELSE history.finished END,
     updated_at = excluded.updated_at`,
 		episodeID, position, duration, finished, nowUnix())
 	return err
@@ -59,10 +65,10 @@ ON CONFLICT(episode_id) DO UPDATE SET
 func (d *DB) GetEpisodeProgress(episodeID int64) (*WatchProgress, error) {
 	var p WatchProgress
 	err := d.db.QueryRow(`
-SELECT h.episode_id, e.show_id, e.episode_no, h.position, h.duration, h.finished, h.updated_at
+SELECT h.episode_id, e.show_id, e.episode_no, MAX(e.episode_end, e.episode_no), h.position, h.duration, h.finished, h.updated_at
 FROM history h JOIN episodes e ON e.id = h.episode_id
 WHERE h.episode_id = ?`, episodeID).Scan(
-		&p.EpisodeID, &p.ShowID, &p.EpisodeNo, &p.Position, &p.Duration, &p.Finished, &p.UpdatedAt)
+		&p.EpisodeID, &p.ShowID, &p.EpisodeNo, &p.EpisodeEnd, &p.Position, &p.Duration, &p.Finished, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -83,11 +89,11 @@ func (d *DB) ListHistory(limit int) ([]*HistoryItem, error) {
 		limit = 50
 	}
 	rows, err := d.db.Query(`
-SELECT episode_id, show_id, name, cover_path, episode_no,
+SELECT episode_id, show_id, name, cover_path, episode_no, episode_end,
        position, duration, finished, updated_at
 FROM (
     SELECT h.episode_id, e.show_id, sh.name AS name, sh.cover_path AS cover_path,
-           e.episode_no, h.position, h.duration, h.finished, h.updated_at,
+           e.episode_no, MAX(e.episode_end, e.episode_no) AS episode_end, h.position, h.duration, h.finished, h.updated_at,
            ROW_NUMBER() OVER (
                PARTITION BY e.show_id
                ORDER BY h.updated_at DESC, h.episode_id DESC
@@ -112,7 +118,7 @@ LIMIT ?`, limit)
 	var out []*HistoryItem
 	for rows.Next() {
 		var h HistoryItem
-		if err := rows.Scan(&h.EpisodeID, &h.ShowID, &h.ShowName, &h.CoverPath, &h.EpisodeNo,
+		if err := rows.Scan(&h.EpisodeID, &h.ShowID, &h.ShowName, &h.CoverPath, &h.EpisodeNo, &h.EpisodeEnd,
 			&h.Position, &h.Duration, &h.Finished, &h.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -125,7 +131,7 @@ LIMIT ?`, limit)
 // ListShowProgress 某部剧每一集的观看进度（详情页选集打勾用），按最近观看倒序
 func (d *DB) ListShowProgress(showID int64) ([]*WatchProgress, error) {
 	rows, err := d.db.Query(`
-SELECT h.episode_id, e.show_id, e.episode_no, h.position, h.duration, h.finished, h.updated_at
+SELECT h.episode_id, e.show_id, e.episode_no, MAX(e.episode_end, e.episode_no), h.position, h.duration, h.finished, h.updated_at
 FROM history h JOIN episodes e ON e.id = h.episode_id
 WHERE e.show_id = ?
 ORDER BY h.updated_at DESC, e.episode_no`, showID)
@@ -136,7 +142,7 @@ ORDER BY h.updated_at DESC, e.episode_no`, showID)
 	var out []*WatchProgress
 	for rows.Next() {
 		var p WatchProgress
-		if err := rows.Scan(&p.EpisodeID, &p.ShowID, &p.EpisodeNo, &p.Position,
+		if err := rows.Scan(&p.EpisodeID, &p.ShowID, &p.EpisodeNo, &p.EpisodeEnd, &p.Position,
 			&p.Duration, &p.Finished, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -197,7 +203,7 @@ func (d *DB) ToggleFavorite(showID int64) (bool, error) {
 	// 收藏时早就存在的集（哪怕用户还没看）不会被误报成更新。
 	var base int
 	if err := d.db.QueryRow(`
-SELECT COALESCE(MAX(e.episode_no), 0) FROM episodes e
+SELECT COALESCE(MAX(MAX(e.episode_end, e.episode_no)), 0) FROM episodes e
 WHERE e.show_id = ? AND e.episode_no >= 1
   AND EXISTS (SELECT 1 FROM sources src WHERE src.episode_id = e.id`+liveSrcCond+`)`, showID).Scan(&base); err != nil {
 		return false, err
@@ -220,7 +226,7 @@ WHERE e.show_id = ? AND e.episode_no >= 1
 //     此时新增的集不该算成「这次更新」；等他追上新进度后自然会亮起来。
 const favWatchedJoinSQL = `
 LEFT JOIN (
-    SELECT e2.show_id AS show_id, MAX(e2.episode_no) AS max_no
+    SELECT e2.show_id AS show_id, MAX(MAX(e2.episode_end, e2.episode_no)) AS max_no
     FROM history h JOIN episodes e2 ON e2.id = h.episode_id
     GROUP BY e2.show_id
 ) w ON w.show_id = s.id`
@@ -252,7 +258,7 @@ JOIN favorites f ON f.show_id = s.id`+favWatchedJoinSQL+playableShowWhere+order+
 	for rows.Next() {
 		var s Show
 		if err := rows.Scan(&s.ID, &s.Name, &s.NormName, &s.CoverPath, &s.Intro, &s.Status,
-			&s.CreatedAt, &s.UpdatedAt, &s.EpCount, &s.EpLatest, &s.WatchedEp, &s.Updates); err != nil {
+			&s.CreatedAt, &s.UpdatedAt, &s.Confidence, &s.ReviewState, &s.EpCount, &s.EpLatest, &s.WatchedEp, &s.Updates); err != nil {
 			return nil, err
 		}
 		s.Tags = []string{}

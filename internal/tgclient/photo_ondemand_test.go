@@ -56,7 +56,7 @@ func TestWarmPhotosAdoptsExistingFile(t *testing.T) {
 
 	// 传 nil api：如果没有走「本地已存在」分支，就会因为缺 API 而白跑，
 	// 这里只验证不会发请求也不报错，且缓存标记被补上。
-	if err := svc.warmShowPhotos(context.Background(), nil, showID); err != nil {
+	if _, err := svc.warmShowPhotos(context.Background(), nil, showID); err != nil {
 		t.Fatalf("warm show photos: %v", err)
 	}
 

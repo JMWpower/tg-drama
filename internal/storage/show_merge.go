@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"tgdrama/internal/parser"
 )
@@ -28,6 +31,7 @@ type MergeShowResult struct {
 
 // MergeShowInto 把 fromID 合并进 toID：只搬来源/剧集/图片/标签/收藏/观看记录，
 // 保留双方已有的 ID；fromID 剧行最后删除，toID 的 ID 与名称不变。
+// 合并后记一条别名（旧剧名 → 目标剧），今后同名来源直接归到目标剧。
 //
 // 与 RebuildFromRaw / MergeDuplicateShows 不同，这里不做整库重解析：
 //   - 单事务，任何冲突（同集两边都有观看记录、来源唯一键冲突、名称不相关）整体回滚；
@@ -36,6 +40,7 @@ type MergeShowResult struct {
 //   - 重复执行会因 fromID 已不存在而报错，不会二次改动。
 //
 // 只应在离线（服务未写入）时调用；调用方必须显式给出 from/to 与备份路径。
+// 在线合并走 (*DB).MergeShow，事务体与这里共用 mergeShowTx。
 func MergeShowInto(ctx context.Context, path string, fromID, toID int64, backupPath string) (*MergeShowResult, error) {
 	result := &MergeShowResult{FromShowID: fromID, ToShowID: toID}
 	if fromID <= 0 || toID <= 0 || fromID == toID {
@@ -58,6 +63,53 @@ func MergeShowInto(ctx context.Context, path string, fromID, toID int64, backupP
 		return result, err
 	}
 	defer tx.Rollback()
+	backup := func() (string, error) { return backupNameDatabase(ctx, abs, backupPath) }
+	res, err := mergeShowTx(ctx, tx, fromID, toID, backup)
+	if err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// MergeShow 在线合并（Web 界面用）：与 MergeShowInto 同一套事务体。
+// 先用 VACUUM INTO 在 data/backups/ 留一份一致性备份，再在单事务里合并。
+func (d *DB) MergeShow(fromID, toID int64) (*MergeShowResult, error) {
+	result := &MergeShowResult{FromShowID: fromID, ToShowID: toID}
+	if fromID <= 0 || toID <= 0 || fromID == toID {
+		return result, errors.New("merge requires two different positive show IDs")
+	}
+	backupDir := filepath.Join(d.baseDir, "backups")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return result, err
+	}
+	backupPath := filepath.Join(backupDir, fmt.Sprintf("merge-%d-to-%d-%d.db", fromID, toID, time.Now().Unix()))
+	if _, err := d.db.Exec(`VACUUM INTO ?`, backupPath); err != nil {
+		return result, fmt.Errorf("backup before merge: %w", err)
+	}
+	ctx := context.Background()
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback()
+	res, err := mergeShowTx(ctx, tx, fromID, toID, nil)
+	if err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	res.Backup = backupPath
+	return res, nil
+}
+
+// mergeShowTx 是离线合并与在线合并共用的事务体：预检 → 备份钩子 → 搬移 →
+// 记别名 → 删源剧。调用方负责开事务与提交；backup 为 nil 时不备份。
+func mergeShowTx(ctx context.Context, tx *sql.Tx, fromID, toID int64, backup func() (string, error)) (*MergeShowResult, error) {
+	result := &MergeShowResult{FromShowID: fromID, ToShowID: toID}
 
 	var fromName, fromNorm, fromCover string
 	if err := tx.QueryRowContext(ctx, `SELECT name, norm_name, cover_path FROM shows WHERE id=?`, fromID).
@@ -157,12 +209,15 @@ WHERE a.episode_id=? AND b.episode_id=?`, e.id, target).Scan(&dup); err != nil {
 		}
 	}
 
-	// 备份与改名工具同一套保证：先备份成功，再写库。
-	backup, err := backupNameDatabase(ctx, abs, backupPath)
-	if err != nil {
-		return result, err
+	// 备份钩子：离线工具在这里先备份成功再写库；在线合并的备份
+	// 由调用方在开事务前用 VACUUM INTO 做，backup 为 nil。
+	if backup != nil {
+		b, err := backup()
+		if err != nil {
+			return result, err
+		}
+		result.Backup = b
 	}
-	result.Backup = backup
 
 	for _, e := range fromEps {
 		target, exists := toEps[e.no]
@@ -233,6 +288,11 @@ SELECT ?, tag_id FROM show_tags WHERE show_id=?`, toID, fromID); err != nil {
 		result.CoverTransferred = true
 	}
 
+	// 记别名：旧剧名今后入库直接归到目标剧，不再新建分剧。
+	if err := setShowAlias(tx, fromNorm, fromName, toID); err != nil {
+		return result, err
+	}
+
 	// 删除前确认原剧已无任何引用，避免把孤儿数据留在库里。
 	var refs int
 	if err := tx.QueryRowContext(ctx, `
@@ -246,9 +306,6 @@ SELECT (SELECT COUNT(*) FROM episodes WHERE show_id=?) +
 		return result, fmt.Errorf("refuse merge: show %d still has %d dependent rows", fromID, refs)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM shows WHERE id=?`, fromID); err != nil {
-		return result, err
-	}
-	if err := tx.Commit(); err != nil {
 		return result, err
 	}
 	return result, nil

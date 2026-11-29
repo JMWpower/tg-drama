@@ -105,18 +105,18 @@ type ChatStat struct {
 	Syncing      bool   `json:"syncing"` // 仅接口返回时填充：是否正在后台同步
 }
 
-// ListChatStats 全部频道 + 每个频道已入库的消息数/来源数，按「已启用优先、来源多的优先」排序
+// ListChatStats 全部频道 + 每个频道已入库的消息数/来源数，按「已启用优先、来源多的优先」排序。
+// 计数用一次 GROUP BY 聚合再 JOIN（而不是每个频道跑 4 次关联 COUNT，约 35ms → 约 5ms）。
 func (d *DB) ListChatStats() ([]ChatStat, error) {
 	rows, err := d.db.Query(`
 SELECT c.id, c.tg_chat_id, COALESCE(c.name, ''), COALESCE(c.username, ''), COALESCE(c.type, ''),
        c.enabled, c.last_offset_id, c.last_top_id, c.synced_at,
-       (SELECT COUNT(*) FROM sources s WHERE s.chat_id = c.id)
-     + (SELECT COUNT(*) FROM show_photos p WHERE p.chat_id = c.id),
-       (SELECT COUNT(*) FROM sources s WHERE s.chat_id = c.id)
+       COALESCE(sc.cnt, 0) + COALESCE(pc.cnt, 0),
+       COALESCE(sc.cnt, 0)
 FROM chats c
-ORDER BY c.enabled DESC,
-         (SELECT COUNT(*) FROM sources s WHERE s.chat_id = c.id) DESC,
-         c.id`)
+LEFT JOIN (SELECT chat_id, COUNT(*) AS cnt FROM sources GROUP BY chat_id) sc ON sc.chat_id = c.id
+LEFT JOIN (SELECT chat_id, COUNT(*) AS cnt FROM show_photos GROUP BY chat_id) pc ON pc.chat_id = c.id
+ORDER BY c.enabled DESC, COALESCE(sc.cnt, 0) DESC, c.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -233,6 +233,12 @@ func (d *DB) PurgeChatData(tgID int64) (PurgeStats, error) {
 				files = append(files, p)
 			}
 		}
+		// 遍历中途出错时不能继续 DELETE：否则文件列表不完整，
+		// 删掉的来源对应的缓存文件会变成孤儿文件占着空间。
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return st, err
+		}
 		rows.Close()
 	}
 
@@ -250,6 +256,11 @@ func (d *DB) PurgeChatData(tgID int64) (PurgeStats, error) {
 		return st, err
 	}
 
+	// 先清变体：source_variants.source_id 没有 ON DELETE CASCADE，
+	// 直接删来源会触发外键约束失败（重建删垃圾来源时在真实库上失败过）。
+	if _, err := tx.Exec(`DELETE FROM source_variants WHERE source_id IN (SELECT id FROM sources WHERE chat_id = ?)`, chatPK); err != nil {
+		return st, err
+	}
 	if _, err := tx.Exec(`DELETE FROM sources WHERE chat_id = ?`, chatPK); err != nil {
 		return st, err
 	}
@@ -283,6 +294,10 @@ AND NOT EXISTS (SELECT 1 FROM show_photos p WHERE p.show_id = shows.id)`)
 			files = append(files, cover)
 		}
 	}
+	if err := coverRows.Err(); err != nil {
+		coverRows.Close()
+		return st, err
+	}
 	coverRows.Close()
 	for _, id := range deadShows {
 		if _, err := tx.Exec(`DELETE FROM show_tags WHERE show_id = ?`, id); err != nil {
@@ -291,6 +306,13 @@ AND NOT EXISTS (SELECT 1 FROM show_photos p WHERE p.show_id = shows.id)`)
 		if _, err := tx.Exec(`DELETE FROM shows WHERE id = ?`, id); err != nil {
 			return st, err
 		}
+	}
+
+	// 同步断点归零：数据已清干净，下次同步必须从头回填，否则补拉（只取比
+	// last_top_id 更新的）和回填（只从 last_offset_id 往更旧扫）都够不着
+	// 刚删掉的那段（last_offset_id..last_top_id），频道重开后永远是空的。
+	if _, err := tx.Exec(`UPDATE chats SET last_top_id = 0, last_offset_id = 0 WHERE id = ?`, chatPK); err != nil {
+		return st, err
 	}
 
 	var epsAfter, showsAfter int

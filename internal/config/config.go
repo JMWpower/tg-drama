@@ -68,11 +68,36 @@ type DataConfig struct {
 type StreamConfig struct {
 	// ChunkKB 单次 upload.getFile 读取的块大小（64~1024KB，必须是 4KB 的倍数；
 	// 官方上限 1MB，默认 1024 让请求数减半，配合预读收益最大）
+	// 注意：实际流式块布局固定为 1MB 窗口（Telegram 单次请求不得跨 1MB
+	// 窗口），chunk_kb 只决定内存块缓存的单块上限，不改变块布局。
 	ChunkKB int `yaml:"chunk_kb"`
 	// CacheMB 已读视频块的内存缓存上限，用于拖动/重播时直接命中
 	CacheMB int `yaml:"cache_mb"`
-	// DiskCacheMB 视频块磁盘缓存上限（边播边落盘，重启有效；0=关闭）
+	// DiskCacheMB 视频块磁盘缓存上限（边播边落盘，重启有效；0=关闭，
+	// 不写时默认 2048MB，与 README 一致）
 	DiskCacheMB int `yaml:"disk_cache_mb"`
+	// diskCacheMBSet 配置文件里是否显式写了 disk_cache_mb：
+	// 0 既是「关闭」也是零值，不靠它区分「没写」和「写了 0」。
+	diskCacheMBSet bool
+}
+
+// UnmarshalYAML 记录 disk_cache_mb 是否显式出现，以便 applyDefaults
+// 在「没写」时补默认 2048MB、在「写了 0」时保持关闭。
+func (s *StreamConfig) UnmarshalYAML(value *yaml.Node) error {
+	var raw struct {
+		ChunkKB     int  `yaml:"chunk_kb"`
+		CacheMB     int  `yaml:"cache_mb"`
+		DiskCacheMB *int `yaml:"disk_cache_mb"`
+	}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	s.ChunkKB, s.CacheMB = raw.ChunkKB, raw.CacheMB
+	if raw.DiskCacheMB != nil {
+		s.DiskCacheMB = *raw.DiskCacheMB
+		s.diskCacheMBSet = true
+	}
+	return nil
 }
 
 // Load 读取并解析配置文件
@@ -89,7 +114,8 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
-// Default 返回内置默认配置：插件环境没有 config.yaml 时使用（Web 端链路无需任何凭证）。
+// Default 返回内置默认配置：插件环境没有 config.yaml 时使用
+// （MTProto 直连，默认用 Telegram Desktop 官方应用凭证）。
 func Default() *Config {
 	c := &Config{}
 	c.applyDefaults()
@@ -128,11 +154,22 @@ func (c *Config) applyDefaults() {
 	if c.Stream.ChunkKB > 1024 {
 		c.Stream.ChunkKB = 1024
 	}
+	// chunk_kb 必须是 4KB 的倍数（注释里一直这么要求，但以前没校验）：
+	// 向下取整到 4 的倍数，避免 web 层再静默改写配置值。
+	c.Stream.ChunkKB -= c.Stream.ChunkKB % 4
 	if c.Stream.CacheMB <= 0 {
 		c.Stream.CacheMB = 128
 	}
+	if c.Stream.CacheMB < 8 {
+		c.Stream.CacheMB = 8
+	}
 	if c.Stream.CacheMB > 1024 {
 		c.Stream.CacheMB = 1024
+	}
+	// 磁盘缓存默认 2048MB（README 写明的默认值）：以前这里只做夹取，
+	// 没写配置时 DiskCacheMB 是零值 0，等于静默关闭了磁盘缓存。
+	if !c.Stream.diskCacheMBSet {
+		c.Stream.DiskCacheMB = 2048
 	}
 	if c.Stream.DiskCacheMB < 0 {
 		c.Stream.DiskCacheMB = 0

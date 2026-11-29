@@ -123,18 +123,44 @@ func hashFor(hashes []tg.FileHash, offset int64) (tg.FileHash, bool) {
 	return tg.FileHash{}, false
 }
 
+// cdnHashWindow CDN 哈希窗口：128KB，与 Telegram 给出的 FileHash 一致。
+const cdnHashWindow = 128 * 1024
+
+// alignCDNRequest 把任意 [offset, offset+limit) 对齐成合法的 CDN 请求：
+//   - 起点向下对齐到 4KB（快启/续播残段的起点可能在块中间）；
+//   - 长度向上补到 128KB 哈希窗口的整数倍，这样哈希校验看到的每个窗口
+//     都是完整的（文件尾除外，CDN 会在文件尾提前返回更短的数据）。
+//
+// 返回对齐后的起点/长度，以及开头要跳过的字节数。
+func alignCDNRequest(offset int64, limit int) (alignedOffset int64, alignedLimit int, skip int) {
+	if limit <= 0 || offset < 0 {
+		return 0, 0, 0
+	}
+	alignedOffset = offset - offset%cdnMinChunk
+	skip = int(offset - alignedOffset)
+	need := skip + limit
+	alignedLimit = ((need + cdnHashWindow - 1) / cdnHashWindow) * cdnHashWindow
+	return alignedOffset, alignedLimit, skip
+}
+
 // CDNChunk 从 CDN DC 读取一段已解密、已校验的文件数据。
 // src 仅用于哈希校验失败时的日志定位；令牌失效返回 ErrCDNTokenInvalid。
+//
+// 调用方不需要自己对齐：文件最后一块（长度任意）、块中间的快启残段
+// （起点任意）都会在这里先对齐再取，取完按请求裁剪返回。旧实现直接
+// 要求 offset/limit 都被 4KB 整除，最后一块必定报错，CDN 文件播不到尾。
 func (s *Service) CDNChunk(ctx context.Context, red *CDNRedirect,
 	src *storage.Source, offset int64, limit int) ([]byte, error) {
 
 	if red == nil {
 		return nil, ErrCDNTokenInvalid
 	}
-	if offset%cdnMinChunk != 0 || limit%cdnMinChunk != 0 {
-		// 调用方传入的块偏移/长度必须与 CDN 规则对齐（块布局已保证）
-		return nil, fmt.Errorf("CDN 分片未对齐 offset=%d limit=%d", offset, limit)
+	if limit <= 0 || offset < 0 {
+		return nil, fmt.Errorf("CDN 请求参数非法 offset=%d limit=%d", offset, limit)
 	}
+	reqLimit := limit
+	alignedOffset, alignedLimit, skip := alignCDNRequest(offset, limit)
+	offset, limit = alignedOffset, alignedLimit
 	api := s.API()
 	if api == nil {
 		return nil, ErrNotAuthorized
@@ -195,6 +221,15 @@ func (s *Service) CDNChunk(ctx context.Context, red *CDNRedirect,
 			return nil, fmt.Errorf("CDN 分片哈希不匹配 offset=%d len=%d", from+offset, to-from)
 		}
 	}
+	// 哈希是在对齐后的完整数据上校验的；返回时按原始请求裁剪
+	// （去掉起点对齐多取的前缀，和末尾补到窗口的冗余字节）。
+	if skip >= len(out) {
+		return nil, nil
+	}
+	out = out[skip:]
+	if len(out) > reqLimit {
+		out = out[:reqLimit]
+	}
 	return out, nil
 }
 
@@ -224,7 +259,11 @@ func (s *Service) cdnRequestChunk(ctx context.Context, cdnAPI, master *tg.Client
 			}
 			lastErr = err
 			if attempt < cdnRetries-1 {
-				time.Sleep(time.Duration(300*(1<<attempt)) * time.Millisecond)
+				// 用 waitCtx 而不是 time.Sleep：ctx 取消时立即退出，
+				// 否则客户端断开后这里还会空等、占住播放信号量。
+				if !waitCtx(ctx, time.Duration(300*(1<<attempt))*time.Millisecond) {
+					return nil, ctx.Err()
+				}
 			}
 			continue
 		}

@@ -201,7 +201,7 @@ func (s *Service) ingestSearchPage(ctx context.Context, res tg.MessagesMessagesC
 		group := s.expandAlbumMembers(ctx, chat, grouped[id], &budget)
 		// 入库要求升序：相册分段编号与范围帖集号都依赖时间顺序
 		sort.SliceStable(group, func(i, j int) bool { return group[i].ID < group[j].ID })
-		n, ierr := s.ingestPage(ctx, chat, group, pageCaptions(group))
+		n, ierr := s.ingestPage(ctx, chat, group, pageCaptions(group), false)
 		total += n
 		if ierr != nil {
 			log.Printf("搜索结果入库失败 chat=%s: %v", chat.Name, ierr)
@@ -325,7 +325,7 @@ func (s *Service) fillInKnownChats(ctx context.Context, api *tg.Client, name str
 		log.Printf("补全选集：频道 %s 命中 %d 条消息（%s）", c.Name, len(msgs), name)
 		group := s.expandAlbumMembers(ctx, c, msgs, &budget)
 		sort.SliceStable(group, func(i, j int) bool { return group[i].ID < group[j].ID })
-		n, ierr := s.ingestPage(ctx, c, group, pageCaptions(group))
+		n, ierr := s.ingestPage(ctx, c, group, pageCaptions(group), false)
 		total += n
 		if ierr != nil {
 			log.Printf("频道内搜索入库失败 chat=%s: %v", c.Name, ierr)

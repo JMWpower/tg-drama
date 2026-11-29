@@ -48,3 +48,32 @@ func TestPickFromSourcesSkipsMultiEpisodeBundle(t *testing.T) {
 		}
 	}
 }
+
+// TestPickSameDurationTolerance 时长相差 5 秒内视为同一长度，取体积最小的：
+// 603 秒的高码率大文件和 600 秒的小文件是同一内容，不应只因长 3 秒就选大文件。
+func TestPickSameDurationTolerance(t *testing.T) {
+	srcs := []*storage.Source{
+		{ID: 1, FileSize: 40 << 20, Duration: 603, FileName: "高码率.mp4"},
+		{ID: 2, FileSize: 4 << 20, Duration: 600, FileName: "低码率.mp4"},
+		{ID: 3, FileSize: 12 << 20, Duration: 602, FileName: "中等码率.mp4"},
+	}
+	if got := pickFromSources(srcs); got.ID != 2 {
+		t.Fatalf("±5 秒内应选最小体积，实际 %s(%dMB, %vs)", got.FileName, got.FileSize>>20, got.Duration)
+	}
+	// 相差超过 5 秒不是同一长度：仍取最长的那一个
+	srcs = []*storage.Source{
+		{ID: 1, FileSize: 40 << 20, Duration: 610, FileName: "长版.mp4"},
+		{ID: 2, FileSize: 4 << 20, Duration: 600, FileName: "短版.mp4"},
+	}
+	if got := pickFromSources(srcs); got.ID != 1 {
+		t.Fatalf("相差 10 秒应取最长，实际 %s(%vs)", got.FileName, got.Duration)
+	}
+	// 边界：恰好 5 秒算同一组
+	srcs = []*storage.Source{
+		{ID: 1, FileSize: 40 << 20, Duration: 605, FileName: "大文件.mp4"},
+		{ID: 2, FileSize: 4 << 20, Duration: 600, FileName: "小文件.mp4"},
+	}
+	if got := pickFromSources(srcs); got.ID != 2 {
+		t.Fatalf("恰好 5 秒应算同一组取最小，实际 %s(%vs)", got.FileName, got.Duration)
+	}
+}

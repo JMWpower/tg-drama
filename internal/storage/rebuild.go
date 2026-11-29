@@ -12,8 +12,15 @@ import (
 )
 
 // rebuildVersion 重建版本号：解析规则升级后 +1 即可触发全库重建
-// （v31：收紧「# 全是分类词」的标签定名，历史假剧靠重解析修正）
-const rebuildVersion = "43"
+// （v31：收紧「# 全是分类词」的标签定名，历史假剧靠重解析修正；
+// v44：Normalize 增加繁简归一，繁简两种写法的同一部剧重解析后合并；
+// v45：标题区厂牌前缀剥离 + 逗号多集列表 + 品牌标签过滤 + 海报不再建空壳剧，
+// 历史空壳剧靠重解析+清理一次清掉；
+// v46：剥离标题尾部的榜单徽章（「…红果短剧热播榜9000万热度」））
+// v52：借鉴 Python 版的 6 项规则——菠菜/广告关键词表 + 热加载
+// ad_keywords.txt、补漏噪声词（加长版/切片/带水印/持续更新中/第X部分）、
+// 「名字+空格」取剧名（「剧名 合集」「剧名 完结」取空格前那段）。
+const rebuildVersion = "55"
 
 // rawDoc 是 pending_msgs.info_json 里 tg.Document 的子集，
 // 用于把「同步时因缺 caption 被丢弃」的视频重新纳入媒体库。
@@ -194,6 +201,7 @@ ORDER BY p.chat_id, p.message_id`)
 		showName    string
 		norm        string
 		epNo        int
+		epEnd       int // 该来源覆盖的末集号（单视频 + 范围文案时大于 epNo）；默认等于 epNo
 		parsed      *parser.Parsed
 		dropped     bool
 	}
@@ -252,6 +260,12 @@ ORDER BY p.chat_id, p.message_id`)
 		// 集号分配与在线采集一致：相册声明范围 > 单集 caption > 文件名 > 相册起点
 		k := gKey{s.chatID, s.groupedID}
 		c.epNo = albums.ResolveSized(s.chatID, s.groupedID, c.parsed, fromCaption, s.fileName, groupedCount[k], groupSize[k])
+		c.epEnd = c.epNo
+		// 单视频 + 范围文案（如「第16集，第17集」只有一个视频）才保留末集号；
+		// 相册成员各占一集（范围由 ResolveSized 按成员分摊），末集等于集号。
+		if (s.groupedID == 0 || groupSize[k] <= 1) && c.parsed != nil && c.parsed.EpEnd > c.epNo {
+			c.epEnd = c.parsed.EpEnd
+		}
 		if s.groupedID != 0 {
 			groupedCount[k]++
 		}
@@ -290,6 +304,7 @@ ORDER BY p.chat_id, p.message_id`)
 				cands[i].showName, cands[i].norm = m.Name, n
 				if m.Ep > 0 {
 					cands[i].epNo = m.Ep
+					cands[i].epEnd = m.Ep // 多标题预览里每个视频各是一集
 				}
 				multiApplied++
 			}
@@ -360,13 +375,75 @@ ORDER BY p.chat_id, p.message_id`)
 		}
 		srows.Close()
 	}
+	// 手动合并留下的别名：旧剧名 → 目标剧。候选名是别名时直接归到目标剧，
+	// 不新建分剧，也不把目标剧改名成别名。
+	aliasTargetByNorm := map[string]int64{}
+	if arows, aerr := d.db.Query(`SELECT alias_norm, target_show_id FROM show_aliases`); aerr == nil {
+		for arows.Next() {
+			var norm string
+			var target int64
+			if err := arows.Scan(&norm, &target); err == nil {
+				aliasTargetByNorm[norm] = target
+			}
+		}
+		arows.Close()
+	}
+	// 3.15 合并集末集封顶：单视频覆盖多集时（文案「第16集，第17集」只有一个视频），
+	// 该集的末集号不能越过同一部剧的下一集（已有独立的第17集时，16集的末集只能是16，
+	// 否则两集会重叠）。按集号排序后取下一个不同的集号作上限。
+	{
+		byShow := map[string][]int{}
+		for i := range cands {
+			byShow[cands[i].norm] = append(byShow[cands[i].norm], i)
+		}
+		for _, idxs := range byShow {
+			sort.Slice(idxs, func(a, b int) bool { return cands[idxs[a]].epNo < cands[idxs[b]].epNo })
+			for j, idx := range idxs {
+				if cands[idx].epEnd <= cands[idx].epNo {
+					continue
+				}
+				next := 0
+				for k := j + 1; k < len(idxs); k++ {
+					if cands[idxs[k]].epNo > cands[idx].epNo {
+						next = cands[idxs[k]].epNo
+						break
+					}
+				}
+				if next > 0 && cands[idx].epEnd >= next {
+					cands[idx].epEnd = next - 1
+				}
+			}
+		}
+	}
+
+	// 3.16 合并集末集取同名同集所有候选的最大值：同一集可能有多个来源，
+	// 有的文案只写「第16集」（末集 16），有的写「第16集，第17集」（末集 17）；
+	// 只要有一个视频覆盖到 17，这集就是 16/17。直接用最后一个候选的末集号
+	// 会被只写单集的来源盖掉（v47 在真实库上就这么丢了死灵法师的 16/17）。
+	type epEndKey struct {
+		norm string
+		epNo int
+	}
+	finalEpEnd := map[epEndKey]int{}
+	for i := range cands {
+		k := epEndKey{cands[i].norm, cands[i].epNo}
+		if cands[i].epEnd > finalEpEnd[k] {
+			finalEpEnd[k] = cands[i].epEnd
+		}
+	}
+	for i := range cands {
+		cands[i].epEnd = finalEpEnd[epEndKey{cands[i].norm, cands[i].epNo}]
+	}
+
 	epIDByKey := map[[2]int64]int64{}
-	if erows, eerr := d.db.Query(`SELECT id, show_id, episode_no FROM episodes`); eerr == nil {
+	epEndByKey := map[[2]int64]int{}
+	if erows, eerr := d.db.Query(`SELECT id, show_id, episode_no, MAX(episode_end, episode_no) FROM episodes`); eerr == nil {
 		for erows.Next() {
 			var id, showID int64
-			var epNo int
-			if err := erows.Scan(&id, &showID, &epNo); err == nil {
+			var epNo, epEnd int
+			if err := erows.Scan(&id, &showID, &epNo, &epEnd); err == nil {
 				epIDByKey[[2]int64{showID, int64(epNo)}] = id
+				epEndByKey[[2]int64{showID, int64(epNo)}] = epEnd
 			}
 		}
 		erows.Close()
@@ -413,12 +490,17 @@ VALUES (?, ?, '连载中', ?, ?)`)
 	}
 	defer renShow.Close()
 	insEp, err := tx.Prepare(`
-INSERT INTO episodes (show_id, episode_no, created_at, updated_at)
-VALUES (?, ?, ?, ?)`)
+INSERT INTO episodes (show_id, episode_no, episode_end, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer insEp.Close()
+	updEpEnd, err := tx.Prepare(`UPDATE episodes SET episode_end = ?, updated_at = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer updEpEnd.Close()
 	touchShow, err := tx.Prepare(`UPDATE shows SET updated_at = ? WHERE id = ?`)
 	if err != nil {
 		return err
@@ -440,6 +522,11 @@ VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
 	defer insTag.Close()
 
 	for _, id := range dropped {
+		// 先清变体：source_variants.source_id 没有 ON DELETE CASCADE，
+		// 直接删来源会触发外键约束失败，整个重建回滚（v47 在真实库上就这么失败过）。
+		if _, err := tx.Exec(`DELETE FROM source_variants WHERE source_id = ?`, id); err != nil {
+			return err
+		}
 		if _, err := delSrc.Exec(id); err != nil {
 			return err
 		}
@@ -453,6 +540,16 @@ VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
 	for _, c := range cands {
 		showID, ok := showIDByNorm[c.norm]
 		if !ok {
+			// 别名剧名：归到合并后的目标剧（目标剧已删时走正常新建）。
+			if target, isAlias := aliasTargetByNorm[c.norm]; isAlias {
+				if _, exists := showNameByID[target]; exists {
+					showID = target
+					showIDByNorm[c.norm] = target
+					ok = true
+				}
+			}
+		}
+		if !ok {
 			res, ierr := insShow.Exec(c.showName, c.norm, nowUnix(), nowUnix())
 			if ierr != nil {
 				continue
@@ -464,7 +561,7 @@ VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
 			showID = id
 			showIDByNorm[c.norm] = id
 			showNameByID[id] = c.showName
-		} else if showNameByID[showID] != c.showName {
+		} else if _, isAlias := aliasTargetByNorm[c.norm]; !isAlias && showNameByID[showID] != c.showName {
 			if _, uerr := renShow.Exec(c.showName, nowUnix(), showID); uerr == nil {
 				showNameByID[showID] = c.showName
 			}
@@ -473,7 +570,7 @@ VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
 		ekey := [2]int64{showID, int64(c.epNo)}
 		epID, ok := epIDByKey[ekey]
 		if !ok {
-			res, ierr := insEp.Exec(showID, c.epNo, nowUnix(), nowUnix())
+			res, ierr := insEp.Exec(showID, c.epNo, c.epEnd, nowUnix(), nowUnix())
 			if ierr != nil {
 				continue
 			}
@@ -483,7 +580,13 @@ VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
 			}
 			epID = id
 			epIDByKey[ekey] = id
+			epEndByKey[ekey] = c.epEnd
 			_, _ = touchShow.Exec(nowUnix(), showID)
+		} else if epEndByKey[ekey] != c.epEnd {
+			// 已有集的覆盖范围变了（本次重建算出的末集号不同），同步更新，
+			// 否则 v47 重建后老集仍是旧末集号。
+			_, _ = updEpEnd.Exec(c.epEnd, nowUnix(), epID)
+			epEndByKey[ekey] = c.epEnd
 		}
 		if c.src.revived {
 			cap := texts[msgKey{c.src.chatID, c.src.messageID}]
@@ -754,31 +857,32 @@ SELECT id, episode_id, chat_id, message_id FROM sources ORDER BY episode_id, cha
 	log.Printf("预览图重新归属 %d 张（耗时 %s）", remapped, time.Since(photoStart).Round(time.Millisecond))
 
 	// 6. 清理孤儿数据：无来源的集、无集无图的剧
+	// NOT EXISTS 替代 NOT IN (UNION ...)：UNION 要先物化去重全表，
+	// EXISTS 找到第一条就停，还能走索引。
 	cleanStart := time.Now()
-	if _, err := d.db.Exec(`DELETE FROM episodes WHERE id NOT IN (SELECT DISTINCT episode_id FROM sources)`); err != nil {
+	if _, err := d.db.Exec(`DELETE FROM episodes WHERE NOT EXISTS (SELECT 1 FROM sources s WHERE s.episode_id = episodes.id)`); err != nil {
 		return err
 	}
-	if _, err := d.db.Exec(`DELETE FROM show_tags WHERE show_id NOT IN (
-SELECT DISTINCT show_id FROM episodes
-UNION SELECT DISTINCT show_id FROM show_photos)`); err != nil {
+	if _, err := d.db.Exec(`DELETE FROM show_tags WHERE NOT EXISTS (SELECT 1 FROM episodes e WHERE e.show_id = show_tags.show_id)
+  AND NOT EXISTS (SELECT 1 FROM show_photos p WHERE p.show_id = show_tags.show_id)`); err != nil {
 		return err
 	}
-	res, err := d.db.Exec(`DELETE FROM shows WHERE id NOT IN (
-SELECT DISTINCT show_id FROM episodes
-UNION SELECT DISTINCT show_id FROM show_photos)`)
+	res, err := d.db.Exec(`DELETE FROM shows WHERE NOT EXISTS (SELECT 1 FROM episodes e WHERE e.show_id = shows.id)
+  AND NOT EXISTS (SELECT 1 FROM show_photos p WHERE p.show_id = shows.id)`)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		log.Printf("已清理 %d 部空壳短剧", n)
 	}
-	// 6.1 只剩预览图、没有剧集，剧名又是分类词的假剧（#制服 / #诱惑 这类
-	// 旧规则按标签建的）：连图一起清掉，否则列表里会一直挂着「诱惑」这种条目。
-	// 有正经剧名的「纯图集」不在此列。
-	if n, err := d.purgeJunkPhotoOnlyShows(); err != nil {
+	// 6.1 只有预览图、没有剧集的空壳剧：海报/季宣图先到、视频未到时旧
+	// 规则会给每张图建一部剧（实测占库 58%），重建第 5 步已先把能归属
+	// 到真剧的图移走，剩下的都是视频从未来过的空壳，连图一起清掉；
+	// 用户收藏过的除外（favorites 里有记录的保留）。
+	if n, err := d.purgePhotoOnlyShows(); err != nil {
 		return err
 	} else if n > 0 {
-		log.Printf("已清理 %d 部只有图、名字是分类词的假剧", n)
+		log.Printf("已清理 %d 部只有图、没有剧集的空壳剧", n)
 	}
 
 	log.Printf("清理孤儿数据耗时 %s", time.Since(cleanStart).Round(time.Millisecond))
@@ -796,26 +900,25 @@ UNION SELECT DISTINCT show_id FROM show_photos)`)
 	return nil
 }
 
-// purgeJunkPhotoOnlyShows 删除「没有剧集、只剩预览图、剧名本身是分类词」的假剧。
-// 这些是旧解析规则把 #制服 / #诱惑 这类标签当剧名建出来的空壳，图片已无从
-// 归属到真剧，留着只会让列表里出现「诱惑」这种条目；连同 show_photos /
-// show_tags 行一起删。返回删除的剧数。
-func (d *DB) purgeJunkPhotoOnlyShows() (int, error) {
-	rows, err := d.db.Query(`SELECT id, name FROM shows WHERE id NOT IN (
-SELECT DISTINCT show_id FROM episodes)`)
+// purgePhotoOnlyShows 删除「没有剧集、只剩预览图」的空壳剧。旧规则里海报/
+// 季宣图先到时会给每张图建一部剧，视频从未来过，列表里就挂着几千条
+// 点进去空无一物的条目；重建第 5 步已先把能归属到真剧的图移走，
+// 剩下的图片已无从归属，连同 show_photos / show_tags 行一起删。
+// 用户收藏过的剧保留。返回删除的剧数。
+func (d *DB) purgePhotoOnlyShows() (int, error) {
+	rows, err := d.db.Query(`SELECT id FROM shows WHERE NOT EXISTS (
+SELECT 1 FROM episodes e WHERE e.show_id = shows.id)
+AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.show_id = shows.id)`)
 	if err != nil {
 		return 0, err
 	}
 	var ids []int64
 	for rows.Next() {
 		var id int64
-		var name string
-		if err := rows.Scan(&id, &name); err != nil {
+		if err := rows.Scan(&id); err != nil {
 			continue
 		}
-		if parser.IsJunkShowName(name) {
-			ids = append(ids, id)
-		}
+		ids = append(ids, id)
 	}
 	rows.Close()
 	if len(ids) == 0 {

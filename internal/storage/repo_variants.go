@@ -37,7 +37,7 @@ SELECT id, source_id, doc_id, access_hash, file_reference, file_size, duration, 
 FROM source_variants WHERE id = ?`, id)
 	v := &SourceVariant{}
 	if err := row.Scan(&v.ID, &v.SourceID, &v.DocID, &v.AccessHash, &v.FileReference,
-			&v.FileSize, &v.Duration, &v.Width, &v.Height, &v.Mime, &v.Codec); err != nil {
+		&v.FileSize, &v.Duration, &v.Width, &v.Height, &v.Mime, &v.Codec); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrVariantNotFound
 		}

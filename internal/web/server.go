@@ -24,9 +24,12 @@ type Server struct {
 	store *storage.DB
 	svc   *tgclient.Service
 
-	// 在线播放（Telegram 流式代理）：单协程顺序按块读取，避免并发请求触发 TG 风控
+	// 在线播放（Telegram 流式代理）：顺序写出、多路并发取块
+	// （Nekogram/官方做法：同一文件最多 4 个 upload.getFile 在飞）
 	chunks *streamCache
-	// 块布局：块 0 = headSize（128KB 快启头块），其后每块 blockSize（1MB）
+	// 块布局：块 0 = headSize（128KB 快启头块），其后每块 1MB（见 tgstream.go）。
+	// blockSize 是内存块缓存的单块上限（来自 chunk_kb），不是流式块大小：
+	// 块布局固定为 1MB 窗口，chunk_kb 改不成块大小。
 	headSize   int64
 	blockSize  int64
 	fetchChunk sourceFetchFunc
@@ -42,8 +45,20 @@ type Server struct {
 	// cacheDir 磁盘图片缓存目录（没有真实封面时生成的占位图存在这里）
 	cacheDir string
 
+	// prefetching 正在预取下一集的剧集 ID（去重：同一集只预取一次）
+	prefetching sync.Map
+
 	// rank 外部榜单服务（nil 表示关闭排行榜）
 	rank *rankings.Service
+	// boardCoverTry 榜单封面兜底的尝试记录：同一部剧 1 小时内只试一次下载，
+	// 避免用户每次滚动列表都对榜单站点打一次请求
+	boardCoverMu  sync.Mutex
+	boardCoverTry map[int64]time.Time
+
+	// searchMu/searchRunning 站点搜索匹配的后台任务状态：
+	// 一次只跑一个，启动/榜单刷新/手动重新评估都会触发，重复触发时跳过。
+	searchMu      sync.Mutex
+	searchRunning bool
 }
 
 // NewServer 创建 Web 服务
@@ -55,7 +70,9 @@ func NewServer(store *storage.DB, svc *tgclient.Service) *Server {
 }
 
 // SetCacheDir 指定磁盘图片缓存目录（占位封面写在这里）
-func (s *Server) SetCacheDir(dir string) { s.cacheDir = dir }
+func (s *Server) SetCacheDir(dir string) {
+	s.cacheDir = dir
+}
 
 // SetRankings 挂上榜单服务（nil 表示关闭排行榜页签）
 func (s *Server) SetRankings(r *rankings.Service) { s.rank = r }
@@ -136,6 +153,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/episodes/{id}/lines", s.handleEpisodeLines)
 	mux.HandleFunc("GET /api/episodes/{id}/play", s.handleEpisodePlay)
 	mux.HandleFunc("GET /api/episodes/{id}/qualities", s.handleEpisodeQualities)
+	// 下一集预取：播当前集时把下一集头两块提前进缓存，切集首帧不用再等 Telegram
+	mux.HandleFunc("POST /api/episodes/{id}/prefetch-next", s.handlePrefetchNext)
 	mux.HandleFunc("GET /api/covers/{id}", s.handleCover)
 	mux.HandleFunc("GET /api/photos/{id}", s.handlePhoto)
 	mux.HandleFunc("GET /api/stream/{id}", s.handleStream)
@@ -151,6 +170,7 @@ func (s *Server) Handler() http.Handler {
 
 	// 排行榜（外部公开榜单 + 本地片库匹配）
 	mux.HandleFunc("GET /api/rankings", s.handleRankings)
+	mux.HandleFunc("GET /api/rankings/recommended", s.handleRankingsRecommended)
 	mux.HandleFunc("POST /api/rankings/refresh", s.handleRankingsRefresh)
 
 	// 排行榜名称匹配规则（用户可编辑的 match-rules.yaml）
@@ -162,9 +182,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/chats", s.handleChats)
 	mux.HandleFunc("POST /api/chats/refresh", s.handleChatsRefresh)
 	mux.HandleFunc("GET /api/chats/recommend", s.handleChatRecommend)
+	mux.HandleFunc("GET /api/chats/join-prompt", s.handleJoinPrompt)
 	mux.HandleFunc("POST /api/chats/toggle", s.handleToggleChat)
 	mux.HandleFunc("POST /api/chats/sync", s.handleChatSync)
 	mux.HandleFunc("POST /api/chats/join-recommend", s.handleChatsJoinRecommend)
+	mux.HandleFunc("POST /api/chats/organize", s.handleChatsOrganize)
 	mux.HandleFunc("GET /api/download/status", s.handleDownloadStatus)
 	mux.HandleFunc("GET /api/cache/usage", s.handleCacheUsage)
 	mux.HandleFunc("POST /api/cache/clear", s.handleCacheClear)

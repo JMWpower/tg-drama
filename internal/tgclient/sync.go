@@ -3,6 +3,7 @@ package tgclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sort"
 	"strings"
@@ -202,7 +203,7 @@ func (s *Service) catchUpChat(ctx context.Context, api *tg.Client, c *storage.Ch
 		})
 		page := toMessages(msgs)
 		caps := pageCaptions(page)
-		n, ierr := s.ingestPage(ctx, c, page, caps)
+		n, ierr := s.ingestPage(ctx, c, page, caps, true)
 		if ierr != nil {
 			log.Printf("入库失败 chat=%s: %v", c.Name, ierr)
 		}
@@ -278,7 +279,7 @@ func (s *Service) syncChatHistory(ctx context.Context, api *tg.Client, c *storag
 			end = len(page)
 		}
 		part := page[start:end]
-		n, err := s.ingestPage(ctx, c, part, pageCaptions(part))
+		n, err := s.ingestPage(ctx, c, part, pageCaptions(part), true)
 		if err != nil {
 			log.Printf("入库失败 chat=%s msg=%d..%d: %v", c.Name, part[0].ID, part[len(part)-1].ID, err)
 		}
@@ -303,8 +304,26 @@ func (s *Service) syncChatHistory(ctx context.Context, api *tg.Client, c *storag
 func (s *Service) scanHistory(ctx context.Context, api *tg.Client, c *storage.Chat) ([]*tg.Message, bool) {
 	peer := &tg.InputPeerChannel{ChannelID: c.TgChatID, AccessHash: c.AccessHash}
 	offsetID := int(c.LastOffset)
+	// 入库守卫·数量门：本频道入库来源数超过已启用频道均值 3 倍，视为异常大频道，
+	// 关闭频道。比较必须同口径（来源数比来源均值）：旧做法拿 Telegram 返回的
+	// 频道消息总数（全部消息，含文字/图片/广告，还有消息 ID 空洞）去比来源均值，
+	// 实测 12 个正常频道里 9 个被误关（消息数 4592~17964 条，均值才 3316 条），
+	// 而且每关一个均值就下降一个，形成死亡螺旋。
+	// 均值是其他已启用频道的平均入库条数（每次现算，不含本频道）；
+	// 没有可比基线（库里还没有其他已入库的启用频道）或人工重开后免检时跳过。
+	avg, _ := s.db.AverageSourcesPerEnabledChat(c.ID)
+	countGuard := avg > 0 && !s.guardCountExempt(c.TgChatID)
+	// 首屏检查：本频道已入库的来源数就超了 3 倍均值，一条不用读直接关闭。
+	// 新频道（库里 0 条）跳过，靠下面的视频计数兜底。
+	if countGuard {
+		if own, err := s.db.SourceCount(c.ID); err == nil && own > 0 && float64(own) > avg*guardCountRatio {
+			s.guardDisableChat(c, fmt.Sprintf("频道已入库来源 %d 条，是已启用频道均值 %.0f 条的 %d 倍以上", own, avg, guardCountRatio))
+			return nil, false
+		}
+	}
 	var out []*tg.Message
 	pages := 0
+	videosRead := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -333,6 +352,19 @@ func (s *Service) scanHistory(ctx context.Context, api *tg.Client, c *storage.Ch
 		}
 		page := toMessages(msgs)
 		out = append(out, page...)
+		// 兜底：按实际读到的视频条数算（只数视频，不数全部消息——文字/图片/广告
+		// 不占来源数，数了会把正常频道也算超）。新频道回填时靠这一道拦住异常大频道。
+		if countGuard {
+			for _, m := range page {
+				if media, ok := m.Media.(*tg.MessageMediaDocument); ok && media.Video {
+					videosRead++
+				}
+			}
+			if float64(videosRead) > avg*guardCountRatio {
+				s.guardDisableChat(c, fmt.Sprintf("频道已读视频 %d 条，是已启用频道均值 %.0f 条的 %d 倍以上", videosRead, avg, guardCountRatio))
+				return nil, false
+			}
+		}
 		pages++
 		if pages%10 == 0 {
 			log.Printf("频道 %s：已扫描 %d 条历史消息…", c.Name, len(out))
@@ -419,17 +451,10 @@ func (s *Service) pruneMissingChats(seen map[int64]bool) {
 	purged := 0
 	for _, c := range chats {
 		if seen[c.TgChatID] {
-			// 停用的频道不再保留采集数据（用户要求关闭频道即释放空间），
-			// 频道行留着，重新启用后从头同步。
-			if !c.Enabled {
-				if st, err := s.db.PurgeChatData(c.TgChatID); err != nil {
-					log.Printf("清理停用频道「%s」数据失败：%v", c.Name, err)
-				} else if st.Sources > 0 || st.Photos > 0 {
-					purged++
-					log.Printf("停用频道「%s」的数据已清理：视频 %d、剧集 %d、预览图 %d、剧 %d、文件 %d",
-						c.Name, st.Sources, st.Episodes, st.Photos, st.Shows, st.Files)
-				}
-			}
+			// 还在对话列表里的频道不动：人工停用的数据在频道管理页点停用时已经
+			// 就地清掉（handleToggleChat），守卫关掉的要保留数据、重开即恢复；
+			// 这里再清一次分不清两种停用，只会把守卫关掉的频道数据也清掉，
+			// 重开后就再也看不到抓取数据了。
 			continue
 		}
 		st, err := s.db.DeleteChat(c.TgChatID)

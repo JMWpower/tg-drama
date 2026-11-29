@@ -42,7 +42,7 @@ func TestIngestPage(t *testing.T) {
 		videoMessage(12, "母上攻略 第2集 #母上攻略", 1002),
 		videoMessage(13, "母上攻略 第1集 #母上攻略", 1003), // 与 11 同集，按分段处理
 	}
-	n, err := svc.ingestPage(context.Background(), c, msgs, nil)
+	n, err := svc.ingestPage(context.Background(), c, msgs, nil, true)
 	if err != nil {
 		t.Fatalf("ingest page: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestIngestPage(t *testing.T) {
 	}
 
 	// 重复入库：raw_messages 已存在，应全部跳过
-	n, err = svc.ingestPage(context.Background(), c, msgs, nil)
+	n, err = svc.ingestPage(context.Background(), c, msgs, nil, true)
 	if err != nil {
 		t.Fatalf("ingest again: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestIngestSkipsDisabledChat(t *testing.T) {
 	}
 
 	n, err := svc.ingestPage(context.Background(), c,
-		[]*tg.Message{videoMessage(21, "某剧 第1集 #某剧", 2001)}, nil)
+		[]*tg.Message{videoMessage(21, "某剧 第1集 #某剧", 2001)}, nil, true)
 	if err != nil {
 		t.Fatalf("ingest page: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestIngestStoresAltDocuments(t *testing.T) {
 		// 主文档重复出现不能重复入库
 		&tg.Document{ID: 5001, AccessHash: 7, Size: 1024, MimeType: "video/mp4"},
 	}
-	n, err := svc.ingestPage(context.Background(), c, []*tg.Message{msg}, nil)
+	n, err := svc.ingestPage(context.Background(), c, []*tg.Message{msg}, nil, true)
 	if err != nil || n != 1 {
 		t.Fatalf("ingest = %d, %v", n, err)
 	}

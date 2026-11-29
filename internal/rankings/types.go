@@ -46,10 +46,23 @@ type MatchedItem struct {
 	Title string        `json:"title"`
 	Heat  string        `json:"heat,omitempty"`
 	URL   string        `json:"url,omitempty"`
-	Show  *storage.Show `json:"show"`
+	Cover string        `json:"cover,omitempty"`
+	// Seq 匹配后重新编的序号：没匹配上的条目被隐藏后原名次会断点
+	// （第 1 名没命中就从第 4 名开始），榜单页按它显示。
+	Seq  int           `json:"seq"`
+	Show *storage.Show `json:"show"`
 
 	// score 仅用于调试与排序，不下发前端
 	score float64
+}
+
+// RecommendedItem 跨榜推荐的一部剧：全部榜单去重匹配后按名次聚合。
+type RecommendedItem struct {
+	Show     *storage.Show `json:"show"`
+	BestRank int           `json:"best_rank"` // 在全部榜单里的最好名次
+	Top1     int           `json:"top1"`      // 排第 1 的榜单数
+	Boards   int           `json:"boards"`    // 上榜的榜单数
+	RankSum  int           `json:"rank_sum"`  // 各榜名次之和（越小越靠前）
 }
 
 // BoardView 下发给前端的榜单视图

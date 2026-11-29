@@ -259,7 +259,10 @@ func (d *diskCache) dropDoc(docID int64) {
 	_ = os.RemoveAll(d.docDir(docID))
 }
 
-// prune 启动时清理：删除没有有效索引的目录、索引里已不存在的块文件。
+// prune 启动时清理：删除没有有效索引的目录、索引里已不存在的块文件，
+// 并把幸存的索引载入内存、计入 usage——旧实现只清理不加载，
+// 重启后 usage 从 0 开始，2GB 配额会被超用几个 GB，直到每个文档
+// 都被重新访问一遍才恢复。
 func (d *diskCache) prune() {
 	entries, err := os.ReadDir(d.dir)
 	if err != nil {
@@ -280,6 +283,9 @@ func (d *diskCache) prune() {
 			_ = os.RemoveAll(dir)
 			continue
 		}
+		if idx.Blocks == nil {
+			idx.Blocks = map[int64]int64{}
+		}
 		files, _ := os.ReadDir(dir)
 		for _, f := range files {
 			name := f.Name()
@@ -293,6 +299,18 @@ func (d *diskCache) prune() {
 			}
 			if _, ok := idx.Blocks[blockIdx]; !ok {
 				_ = os.Remove(filepath.Join(dir, name))
+				continue
+			}
+			// 注意：这里的 name 来自同目录的 ReadDir，文件必然存在，
+			// 不用再 Stat 一次（旧代码每块都多一次系统调用）。
+			// 索引里有、文件却不在了的块由 serveBlock 在命中时剔除。
+		}
+		// 载入幸存索引并计入占用：loadIndexLocked 再次访问同一 doc 时
+		// 直接命中缓存，不会重复累加 usage。
+		if idx.DocID != 0 {
+			d.indexes[idx.DocID] = &idx
+			for _, size := range idx.Blocks {
+				d.usage += size
 			}
 		}
 	}

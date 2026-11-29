@@ -36,11 +36,11 @@ const (
 
 // MatchRules 规则文件对应的 YAML 结构（面向用户，字段名尽量口语化）。
 type MatchRules struct {
-	Aliases  map[string]string `yaml:"aliases"`       // 榜单名 → 库内名，最高优先级
-	Strip    []string          `yaml:"strip_suffixes"` // 追加的尾部装饰词（与内置词表合并）
-	Replace  []RuleReplace     `yaml:"replacements"`   // 正则替换（进阶）
-	Blocked  []string          `yaml:"blocked_titles"` // 黑名单：这些榜单条目永不匹配
-	Fuzzy    RuleFuzzy         `yaml:"fuzzy"`          // 模糊匹配参数
+	Aliases map[string]string `yaml:"aliases"`        // 榜单名 → 库内名，最高优先级
+	Strip   []string          `yaml:"strip_suffixes"` // 追加的尾部装饰词（与内置词表合并）
+	Replace []RuleReplace     `yaml:"replacements"`   // 正则替换（进阶）
+	Blocked []string          `yaml:"blocked_titles"` // 黑名单：这些榜单条目永不匹配
+	Fuzzy   RuleFuzzy         `yaml:"fuzzy"`          // 模糊匹配参数
 }
 
 // RuleReplace 一条正则替换规则。
@@ -60,10 +60,10 @@ type RuleFuzzy struct {
 
 // compiledRules 编译后的运行时结构；nil 等价于 builtinRules()。
 type compiledRules struct {
-	aliasNorm map[string]string   // Normalize(键) → 值
-	strip     []string            // 内置+用户去尾词（去重）
-	replaces  []compiledReplace   // 编译通过的正则
-	blocked   map[string]bool     // Normalize(黑名单标题)
+	aliasNorm          map[string]string // Normalize(键) → 值
+	strip              []string          // 内置+用户去尾词（去重）
+	replaces           []compiledReplace // 编译通过的正则
+	blocked            map[string]bool   // Normalize(黑名单标题)
 	fuzzyEnabled       bool
 	fuzzyMin           int
 	fuzzyThreshold     float64

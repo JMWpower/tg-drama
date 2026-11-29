@@ -44,6 +44,20 @@ func TestMatchExact(t *testing.T) {
 	}
 }
 
+// TestMatchTraditionalSimplified 榜单标题是繁体、库里是简体
+// （或反过来）时同样要匹配上：两边都走 parser.Normalize 繁简归一。
+func TestMatchTraditionalSimplified(t *testing.T) {
+	shows := append(testShows(), &storage.Show{ID: 9, Name: "乐园触手", NormName: "乐园触手", EpCount: 12})
+	idx := buildShowIndex(shows)
+	sh, score := idx.match("樂園觸手")
+	if sh == nil || sh.ID != 9 {
+		t.Fatalf("繁体榜单标题《樂園觸手》应匹配到 9，实际 %+v", sh)
+	}
+	if score < 0.99 {
+		t.Fatalf("繁简完全匹配分值应接近 1，实际 %.2f", score)
+	}
+}
+
 func TestMatchDecoration(t *testing.T) {
 	idx := buildShowIndex(testShows())
 	cases := []string{
@@ -112,7 +126,12 @@ func TestMatchBoardDedup(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("应匹配 3 部（同剧去重），实际 %d: %+v", len(got), got)
 	}
+	// 原名次保留（1、3、5：2 号同剧去重、4 号没匹配上）；
+	// 展示序号重新编排，不留断点。
 	if got[0].Rank != 1 || got[1].Rank != 3 || got[2].Rank != 5 {
-		t.Fatalf("名次顺序异常: %+v", got)
+		t.Fatalf("原名次异常: %+v", got)
+	}
+	if got[0].Seq != 1 || got[1].Seq != 2 || got[2].Seq != 3 {
+		t.Fatalf("展示序号应重排为 1、2、3，实际 %+v", got)
 	}
 }

@@ -94,6 +94,30 @@ func TestDiskCacheEviction(t *testing.T) {
 	}
 }
 
+// 重启后配额统计：prune 必须把幸存索引计入 usage，
+// 否则重启后 usage 从 0 开始，配额会被超用几个 GB。
+func TestDiskCachePruneLoadsUsage(t *testing.T) {
+	dir := t.TempDir()
+	dc := newDiskCache(filepath.Join(dir, "mc"), 3<<20)
+	block := make([]byte, 1<<20)
+	dc.storeBlock(1, 0, block, 1<<20, 1)
+	dc.storeBlock(2, 0, block, 1<<20, 2)
+	if dc.usage != 2<<20 {
+		t.Fatalf("写入后 usage 应为 2MB，实际 %d", dc.usage)
+	}
+	// 「重启」：新建实例，prune 应恢复 usage。
+	dc2 := newDiskCache(filepath.Join(dir, "mc"), 3<<20)
+	if dc2.usage != 2<<20 {
+		t.Fatalf("重启后 usage 应恢复为 2MB，实际 %d（prune 未加载索引）", dc2.usage)
+	}
+	// 再写 2MB 应触发淘汰，而不是静默超到 4MB。
+	dc2.storeBlock(3, 0, block, 1<<20, 3)
+	dc2.storeBlock(3, 1, block, 1<<20, 3)
+	if dc2.usage > 3<<20 {
+		t.Fatalf("重启后配额未生效，usage=%d 超过 3MB", dc2.usage)
+	}
+}
+
 // 清理：clear 后索引与文件全部消失。
 func TestDiskCacheClear(t *testing.T) {
 	dir := t.TempDir()

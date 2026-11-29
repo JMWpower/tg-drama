@@ -7,13 +7,16 @@ import (
 
 // PendingSource 一条待入库的视频来源：解析结果 + 媒体元信息。
 // Source.EpisodeID 会被批量写入覆盖，调用方无需设置。
+// EpisodeEnd 是该来源覆盖的末集号：单视频文案写「第16集，第17集」时为 17，
+// 相册成员各占一集时等于 EpisodeNo；为 0 时按单集处理。
 type PendingSource struct {
-	ShowName  string
-	NormName  string
-	Intro     string
-	Tags      []string
-	EpisodeNo int
-	Source    Source
+	ShowName   string
+	NormName   string
+	Intro      string
+	Tags       []string
+	EpisodeNo  int
+	EpisodeEnd int
+	Source     Source
 	// Variants 同一条消息里的其它清晰度（Telegram alt_documents）；没有则为空
 	Variants []SourceVariant
 	Raw      RawRecord
@@ -124,7 +127,7 @@ INSERT OR IGNORE INTO sources (
 		epKey := [2]int64{showID, int64(it.EpisodeNo)}
 		epID, ok := epIDs[epKey]
 		if !ok {
-			id, _, uerr := upsertEpisode(tx, showID, it.EpisodeNo)
+			id, _, uerr := upsertEpisodeRange(tx, showID, it.EpisodeNo, it.EpisodeEnd)
 			if uerr != nil {
 				return nil, uerr
 			}

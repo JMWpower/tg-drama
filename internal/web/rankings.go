@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 
 	"tgdrama/internal/rankings"
@@ -18,6 +19,17 @@ func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.rank.Payload())
 }
 
+// handleRankingsRecommended 跨榜推荐：全部榜单去重匹配后按名次聚合，
+// 第 1 名的排最前面。推荐页签的默认内容。
+func (s *Server) handleRankingsRecommended(w http.ResponseWriter, r *http.Request) {
+	if s.rank == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []rankings.RecommendedItem{}})
+		return
+	}
+	items := s.rank.Recommended(100)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
 // handleRankingsRefresh 手动触发一次抓取。仍然受 12 小时间隔约束：
 // 没到时间直接回 200 + too_soon，前端据此提示，不会真的去打外部站点。
 func (s *Server) handleRankingsRefresh(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +40,13 @@ func (s *Server) handleRankingsRefresh(w http.ResponseWriter, r *http.Request) {
 	err := s.rank.Refresh(r.Context(), false)
 	switch {
 	case err == nil:
+		// 榜单数据变了：低可信度剧名可能有了新的匹配目标，顺手重评一次，
+		// 再在后台跑一轮站点搜索匹配。失败只记日志，不影响本次刷新结果。
+		if matched, queued, err := s.ReevaluateAndSearch(); err != nil {
+			log.Printf("[review] 榜单刷新后重评剧名失败: %v", err)
+		} else {
+			log.Printf("[review] 榜单刷新后重评剧名：自动改名 %d 部，待手动匹配 %d 部", matched, queued)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": s.rank.Payload()})
 	case errors.Is(err, rankings.ErrTooSoon):
 		writeJSON(w, http.StatusOK, map[string]any{

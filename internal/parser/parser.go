@@ -116,6 +116,12 @@ var (
 	reEShort = regexp.MustCompile(`(?i)\bE[ _\-]?0*([0-9]{1,2})(?:[^0-9]|$)`)
 	// EP01-10 / EP1~EP10 / E3-5
 	reEPRange = regexp.MustCompile(`(?i)\bEP?[ _]?0*([0-9]{1,3})\s*[-~－～]\s*(?:EP?[ _]?0*)?([0-9]{1,3})\b`)
+	// reEPItem / reEPListSep / reEPListBare 逗号并列的多集声明：
+	// 「第16集，第17集」「第1集，第2集，第3集」是连续多集，相册按组内序号分集；
+	// 「第16、17集」是第二项不带「第」/「集」的同义写法。
+	reEPItem     = regexp.MustCompile(`第\s*([0-9]{1,4}|[零一二三四五六七八九十百千两]{1,4})\s*集`)
+	reEPListSep  = regexp.MustCompile(`^\s*[，,、]\s*$`)
+	reEPListBare = regexp.MustCompile(`第\s*([0-9]{1,4})\s*[、，,]\s*([0-9]{1,4})\s*集`)
 	// 裸数字兜底：_01 / -01 / .01 / [01] / 【01】 / 空格01
 	reBare = regexp.MustCompile(`(?:[\s_\-\.\[\(【】])0*([0-9]{1,3})(?:[\s_\-\.\]\)】]|$)`)
 	// 紧贴汉字的集号兜底：剧名3 / 剧名01 等（文件名常见「xxx1_watermarked.mp4」）。
@@ -135,11 +141,29 @@ var (
 
 	// 正文起始标志：从这里往后都是剧情介绍/简介，不再参与集号与剧名解析
 	reSectionCut = regexp.MustCompile(`(?i)(剧情介绍|剧情简介|内容简介|剧集简介|剧集介绍|故事简介|剧情|简介|介绍|描述|标签|看点|主演|导演|类型)\s*[:：]`)
-	// 括号块，多为频道水印或广告
+	// 括号块：默认只去噪声括号，实质副标题保留（见 stripNoiseBrackets）。
 	reBrackets = regexp.MustCompile(`【[^】]*】|\[[^\]]*\]|「[^」]*」|（[^）]*）|\([^)]*\)`)
+	// reBracketEp 括号里的集号标记（EP1 / 第1集 / 1集）：不是副标题。
+	reBracketEp = regexp.MustCompile(`(?i)^(?:ep\s*[0-9]{1,3}|e\s*[0-9]{1,3}|第\s*[0-9零一二三四五六七八九十百]{1,3}\s*集|[0-9]{1,3}\s*集)$`)
 	// 画质与营销噪声词（watermarked/watermarks 等整体清除）
 	// 含采集站标题尾巴：短剧视频在线观看vert黄果短剧 merge / md5 哈希
-	reNoise = regexp.MustCompile(`(?i)(4k|2k|2160p|1080p|720p|480p|蓝光|超清|高清|标清|中字|字幕|完整版|未删减|无删减|抢先版|watermark\w*|\bhd\b|\bh264\b|\bh265\b|\bmp4\b|\bmkv\b|短剧视频(?:在线观看)?|在线观看|\bvert\b|\bmerge\b|md5\s*[0-9a-f]+|tg\s*[:：]?\s*@?\s*[a-z0-9_]{3,}|黄果(?:短剧)?|黄豆(?:短剧)?)`)
+	// 借鉴 Python 版 JUNK_WORDS：加长版/切片/带水印/有水印版/持续更新中/
+	// 全系列完整版/第X部分（分段标记，不是剧名的一部分）。
+	reNoise = regexp.MustCompile(`(?i)(4k|2k|2160p|1080p|720p|480p|蓝光|超清|高清|标清|中字|字幕|完整版|未删减|无删减|抢先版|爆剧|加长版|切片|带水印|有水印版|持续更新中|全系列完整版|第[一二三四五六七八九十]+部分|[一二三四五六七八九十]+部分|watermark\w*|\bhd\b|\bh264\b|\bh265\b|\bmp4\b|\bmkv\b|短剧视频(?:在线观看)?|在线观看|\bvert\b|\bmerge\b|md5\s*[0-9a-f]+|tg\s*[:：]?\s*@?\s*[a-z0-9_]{3,})`)
+	// 平台词（黄豆/黄果/黄桃/野果/红果）只在两种情况下从剧名里剥：
+	//   ① 后面紧跟平台标签词（短剧/原创），如
+	//      「电车之狼 黄果漫剧版」→「电车之狼 黄果漫剧版」（版本词完整保留）；
+	//   ② 作为独立词元（前后是分隔符/串首尾），如「黄豆短剧」→「短剧」。
+	// 粘在剧名里的（黄豆高中）是剧名本身，保留——2026-11-27 真实库：
+	// reNoise 原来无条件删黄豆/黄果，把「黄豆高中」削成了「高中」。
+	// 「短剧」是通用词，不保留（黄果短剧 → 删干净）；漫剧/版/版本/魔改是
+	// 版本词，不同版本就是另外一部剧，平台名也要完整保留
+	// （「琼明神女录 黄豆版」不再并进「琼明神女录」，2026-11-27 用户确认）。
+	// 「爆剧」是平台营销词，整段剔除（「红果爆剧」先去品牌剩「爆剧」，
+	// 再由 reNoise 删干净；#爆剧 标签本身也是垃圾标签）。
+	rePlatformBrandShort   = regexp.MustCompile(`(黄豆|黄果|黄桃|野果|红果)短剧`)
+	rePlatformBrandVersion = regexp.MustCompile(`(黄豆|黄果|黄桃|野果|红果)(原创|爆剧)`)
+	rePlatformBrandToken   = regexp.MustCompile(`(^|[\s\p{P}]+)(黄豆|黄果|黄桃|野果|红果)($|[\s\p{P}]+)`)
 
 	// reAdTail 引流话术尾巴：频道把转化话术直接拼在标题后面
 	// （「风流御厨 下 群主推荐超稳定VPN」「某剧 点此开通 立刻进群追更」）。
@@ -167,9 +191,25 @@ func (p *Parser) Parse(caption, fileName string) (*Parsed, error) {
 	// 厂牌标记（AI短剧/AI成人短剧）不是剧名，先整体剥掉；文件名路径同样适用。
 	text = reChannelBrand.ReplaceAllString(text, " ")
 	text = reAIBrand.ReplaceAllString(text, " ")
+	text = reAtMention.ReplaceAllString(text, " ")
 	text = reTag.ReplaceAllString(text, " ")
 	// 集号只在「标题区」里找：正文/简介里的「更新到第十六集」「第049期」不是本集集号
 	head := titleZone(text)
+	// 行首的频道/分类前缀不是剧名（「动漫短剧：死灵法师…」），先剥掉再取标题。
+	// 剥掉过前缀意味着文案里有一行显式的「X：标题」，后面的就是剧名——
+	// 即便它比 14 字长，也不是描述文案（looksLikeProse 那条防线要让路）。
+	brandTitle := reTitleBrandPrefix.MatchString(head)
+	head = reTitleBrandPrefix.ReplaceAllString(head, "")
+	// 行首的「平台+分类」/营销前缀不是剧名（「黄果热剧 极品家丁」
+	// 「全网首发 琼明神女录 黄豆版」），先剥掉再取标题。循环剥，叠了
+	// 两层的前缀（「全网首发 黄果热剧 极品家丁」）也要剥干净。
+	for i := 0; i < 3; i++ {
+		next := reTitleSectionPrefix.ReplaceAllString(head, "")
+		if next == head {
+			break
+		}
+		head = next
+	}
 
 	// 以视频扩展名结尾的 caption 实际是文件名，允许裸数字集号
 	ep, epEnd, idx, ok, epProgress := extractEpisodeEx(head, !fromCaption || looksLikeFileName(text))
@@ -227,12 +267,33 @@ func (p *Parser) Parse(caption, fileName string) (*Parsed, error) {
 		// 两种容器都在时，优先与 #标签 完全一致的那个：
 		// 【AI&真人女优梦幻联动 乐园触手】与《乐园触手》并存，#乐园触手 指明了后者；
 		// 都没有命中标签时，仍以《》为正式剧名。
+		// 但「标签是另一容器的前后缀」时要看是哪种重叠（2026-11-27 真实库）：
+		//   - 另一容器是「厂牌/系列前缀 + 标签」（AI&真人女优梦幻联动 乐园触手）：
+		//     标签本身是剧名，用命中的那个；
+		//   - 另一容器是「标签 + 副标题」（阳光合租屋：暧昧同居 / 双生道侣 / 小院青梅先门将至）：
+		//     先出现的容器是标题行，后出现的是预览/合集引用，用先出现的那个。
 		bn, sn, tn := Normalize(bookName), Normalize(squareName), Normalize(tagName)
+		bookIsTag := tn != "" && bn == tn
+		squareIsTag := tn != "" && sn == tn
+		bookHasTagPrefix := tn != "" && bn != tn && strings.HasPrefix(bn, tn)
+		squareHasTagPrefix := tn != "" && sn != tn && strings.HasPrefix(sn, tn)
+		bookHasTagSuffix := tn != "" && bn != tn && strings.HasSuffix(bn, tn)
+		squareHasTagSuffix := tn != "" && sn != tn && strings.HasSuffix(sn, tn)
 		switch {
-		case tn != "" && sn == tn:
-			titleName, hasTitleContainer = squareName, true
-		case tn != "" && bn == tn:
+		case bookIsTag && squareHasTagSuffix:
 			titleName, hasTitleContainer = bookName, true
+		case squareIsTag && bookHasTagSuffix:
+			titleName, hasTitleContainer = squareName, true
+		case (bookIsTag && squareHasTagPrefix) || (squareIsTag && bookHasTagPrefix):
+			if bookIdx < squareIdx {
+				titleName, hasTitleContainer = bookName, true
+			} else {
+				titleName, hasTitleContainer = squareName, true
+			}
+		case bookIsTag:
+			titleName, hasTitleContainer = bookName, true
+		case squareIsTag:
+			titleName, hasTitleContainer = squareName, true
 		default:
 			// 都没命中标签时以《》为正式剧名：【爱琳】《我在斗罗开后宫》、
 			// 【全集完结】《春暖桃花开》里的方括号只是作者/状态，不是剧名。
@@ -259,6 +320,16 @@ func (p *Parser) Parse(caption, fileName string) (*Parsed, error) {
 	// 标题里残留的集号/范围尾巴（「长生录1-10」「全12」「第二季 EP-2」）不是
 	// 剧名的一部分；文件名兜底时连开头的「第一集」也剥掉。
 	titleName = TrimNameNoise(titleName, !fromCaption)
+	// 「名字+空格」取剧名（借鉴 Python 版 _series_key_head）：
+	// 没有《》/【】容器时，「剧名 合集」「剧名 完结」这种「名字 + 状态词」
+	// 的标题，空格后不是剧名的一部分，直接取空格前那段。
+	// 多词剧名/副标题（「斗破 苍穹」「阳光合租屋 暧昧同居」）空格后不是
+	// 标记，headName 返回 ""，不受影响。
+	if !hasTitleContainer {
+		if h := headName(titleName); h != "" {
+			titleName = h
+		}
+	}
 	// 标题候选只剩「第3集 全系列」这类集号+营销尾巴时不是剧名，交给 #标签 定名
 	if isEpisodeishTitle(titleName) {
 		titleName = ""
@@ -266,7 +337,8 @@ func (p *Parser) Parse(caption, fileName string) (*Parsed, error) {
 	// 帖子带了 # 标签，但没有任何一个能当剧名（全是 #美少女 #白袜 这种分类词），
 	// 又没有《》/【】标题容器：剩下的「标题」其实是描述文案，不建剧——
 	// 改用文件名里的剧名；文件名也是哈希时由 ingest 丢弃。
-	if fromCaption && !hasTitleContainer && tagName == "" &&
+	// 但「动漫短剧：标题」这种显式标题行例外：前缀已证明后面是剧名。
+	if fromCaption && !hasTitleContainer && tagName == "" && !brandTitle &&
 		len(reTag.FindAllString(rawText, -1)) > 0 && looksLikeProse(titleName) {
 		if fb := nameFromFileName(fileName); fb != "" && !IsJunkShowName(fb) {
 			titleName = fb
@@ -286,6 +358,13 @@ func (p *Parser) Parse(caption, fileName string) (*Parsed, error) {
 	name, fromTag := chooseName(titleName, tagName, hasTitleContainer, rawText)
 	// 定名后再剥一次集号/范围尾巴：#标签 本身就可能带集号（#亿粉归零第3集）。
 	name = TrimNameNoise(name, false)
+	// 容器标题里粘在词尾的季号是季数不是尾数（儿媳觉醒2 → 儿媳觉醒第二季），
+	// 统一转成「第X季」，避免 S1/S2 被并成一部剧；文件名兜底的粘连数字不转。
+	if hasTitleContainer {
+		name = seasonizeName(name)
+	}
+	// 榜单徽章尾巴（「…红果短剧热播榜9000万热度」）不在 TrimNameNoise 里，单独剥。
+	name = reRankingBadgeTail.ReplaceAllString(name, "")
 	// 剧名完全靠 #标签 定、且原文没有《》/【】容器时，标签很可能只是分类词
 	// （#制服 / #原相机 / #漫剧）。不少频道把真正的剧名写在视频文件名里，
 	// # 后面全是分类——这时用文件名里的名字，避免建出「制服」这种假剧。
@@ -310,7 +389,14 @@ func (p *Parser) Parse(caption, fileName string) (*Parsed, error) {
 	// 标题容器（《》/【】）里的名字是频道自己写的正式剧名，即便撞上分类词
 	// （《偷窥》《户外》）也按剧名处理；只有「靠 #标签 定名」时才怀疑。
 	if IsJunkShowName(name) && !(hasTitleContainer && !fromTag) {
-		return &Parsed{Tags: tags}, errUnrecognized
+		// 标题只是栏目/分类词（「黄果热剧」）或营销前缀：真剧名往往在
+		// 视频文件名里（caption 只有栏目名、文件名是「极品家丁1.mov」），
+		// 用文件名兜底；文件名也是垃圾时再丢弃。
+		if fb := nameFromFileName(fileName); fb != "" && !IsJunkShowName(fb) {
+			name = fb
+		} else {
+			return &Parsed{Tags: tags}, errUnrecognized
+		}
 	}
 	norm := Normalize(name)
 	if epEnd < ep {
@@ -362,12 +448,15 @@ func normalizeTitleWidth(s string) string {
 	}, s)
 }
 
-// Normalize 归一化剧名：小写并只保留汉字、字母、数字，用于跨频道聚合
+// Normalize 归一化剧名：繁体/异体字先折成简体，再小写并只保留
+// 汉字、字母、数字，用于跨频道聚合。
+// 折叠是确定性的单字映射（trad2simp.go，取自 OpenCC）：同一部剧的
+// 繁简两种写法得到同一个键，不会拆成两部剧；显示用的剧名原文不受影响。
 func Normalize(s string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(s) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
+			b.WriteRune(toSimplified(r))
 		}
 	}
 	return b.String()
@@ -607,23 +696,11 @@ func chooseName(title, tag string, hasContainer bool, rawText string) (string, b
 	if t == g {
 		return tag, true
 	}
-	// 标签是标题去掉尾数/季号后的干净版（《穿过薄雾的早晨2》+#穿过薄雾的早晨）：
-	// 用标签，避免「…2」和「…」被拆成两部剧。
-	if rest, ok := strings.CutPrefix(t, g); ok && reTailSuffix.MatchString(rest) {
-		return tag, true
-	}
-	// 有《》/【】标题容器时，容器里的通常是官方剧名；但如果容器名与 #标签
-	// 「互相包含」（同一部剧的干净版/带尾数版），以双重校验匹配到的标签为准，
-	// 避免「…2」和「…」被拆成两部剧。只有匹配不上时才用容器标题。
-	if strings.Contains(t, g) || strings.Contains(g, t) {
-		short, long := utf8.RuneCountInString(g), utf8.RuneCountInString(t)
-		if short > long {
-			short, long = long, short
-		}
-		if float64(short) >= 0.6*float64(long) {
-			return tag, true
-		}
-		return title, false
+	// 标题与标签「互相包含」时按重叠方式定名（见 chooseNameOverlap）：
+	// 副标题是剧名的一部分（阳光合租屋 暧昧同居），不能像旧的 0.6 比例规则
+	// 那样砍掉；粘在词尾的季号（儿媳觉醒2）是季数，要保留成「第X季」。
+	if name, fromTag, ok := chooseNameOverlap(title, tag, hasContainer); ok {
+		return name, fromTag
 	}
 	// 容器与标签不一致时，容器里的就是官方剧名，不再让 #标签 抢名：
 	// 「《刀剑少女在我家》PV预告 #奇幻 #都市 #美少女」正文里出现的「美少女」
@@ -641,10 +718,223 @@ func chooseName(title, tag string, hasContainer bool, rawText string) (string, b
 	return title, false
 }
 
-var reLeadEpisode = regexp.MustCompile(`^\s*(?:第\s*[0-9一二三四五六七八九十百千两]{1,4}\s*[集话回]|EP?\s*-?\s*[0-9]{1,4})`)
+// chooseNameOverlap 处理标题与标签「互相包含」的情况。title/tag 都是 cleanName
+// 后的结果（词之间只剩单个空格，无标点）。2026-11-27 用 Owen 真实库校准，
+// 替换了旧的「互相包含 + 短/长 >= 0.6 就用标签」规则——那条规则会把副标题
+// 当尾数砍掉，同一部剧被拆成两部（阳光合租屋 / 阳光合租屋 暧昧同居后宫、
+// 倚天屠龙记后传 / 倚天屠龙记后传红颜堕、存在感 / 存在感零）。
+//   - tag 是 title 的词前缀，后面是空格分隔的副标题：保留完整 title；
+//   - tag 是 title 首词的粘连前缀：余下恰好是季号（儿媳觉醒2）时，有容器
+//     标题的转成「第X季」保留（seasonizeName），无容器的沿用标签（文件名
+//     里的粘连数字更像分段号）；余下以数字开头（花田里犯的错2小雏菊）
+//     保留完整 title；其余粘连词（欲女梦工厂…）用 tag；
+//   - tag 是 title 的词后缀：用 tag（前面是厂牌/系列前缀）；
+//   - tag 补全了标题（女友的约 → 女友的约定）：用 tag，
+//     但补的如果是版本后缀（庆余年香蕉版）则保留 title。
+func chooseNameOverlap(title, tag string, hasContainer bool) (string, bool, bool) {
+	tw, gw := strings.Fields(title), strings.Fields(tag)
+	if len(tw) == 0 || len(gw) == 0 {
+		return "", false, false
+	}
+	normWords := func(ws []string) []string {
+		out := make([]string, len(ws))
+		for i, w := range ws {
+			out[i] = Normalize(w)
+		}
+		return out
+	}
+	tn, gn := normWords(tw), normWords(gw)
+	if strings.Join(tn, "") == strings.Join(gn, "") {
+		return tag, true, true
+	}
+	// 没有容器时，标题可能是从正文截出来的残段（开头的词被当成标签剥掉了，
+	// 如 #妈妈，你可是我最爱的人 → 标题只剩「你可是我最爱的人」）；
+	// 标签若以标题结尾，标签才是全名。有容器时容器是正式剧名，不走这条。
+	if !hasContainer && strings.HasSuffix(strings.Join(gn, ""), strings.Join(tn, "")) {
+		return tag, true, true
+	}
+	// 词前缀：tag 的词 == title 的前 len(gw) 个词
+	if len(tn) >= len(gn) {
+		match := true
+		for i := range gn {
+			if tn[i] != gn[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			if len(tn) == len(gn) {
+				return tag, true, true
+			}
+			return title, false, true
+		}
+	}
+	// 词后缀：tag 的词 == title 的后 len(gw) 个词
+	if len(tn) > len(gn) {
+		match := true
+		for i := range gn {
+			if tn[len(tn)-len(gn)+i] != gn[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return tag, true, true
+		}
+	}
+	// title 的词是 tag 的词前缀：tag 补全了标题
+	if len(gn) > len(tn) {
+		match := true
+		for i := range tn {
+			if gn[i] != tn[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return tag, true, true
+		}
+	}
+	// 粘连关系：单字标签与 title 首词 / 末词粘连
+	if len(gn) == 1 && len(tn) >= 1 {
+		// tag 补全了首词（女友的约 → 女友的约定）：补的 ≤2 字或是季号时用 tag，
+		// 补的是版本后缀（庆余年香蕉版）时保留 title。
+		if strings.HasPrefix(gn[0], tn[0]) && gn[0] != tn[0] {
+			extra := gn[0][len(tn[0]):]
+			if extraRunes := utf8.RuneCountInString(extra); extraRunes <= 2 {
+				return tag, true, true
+			}
+			if _, ok := seasonFromTail(extra); ok {
+				return tag, true, true
+			}
+			return title, false, true
+		}
+		// tag 是首词的粘连前缀（儿媳觉醒2 / 欲女梦工厂… / 花田里犯的错2小雏菊）
+		if strings.HasPrefix(tn[0], gn[0]) && tn[0] != gn[0] {
+			rest := tn[0][len(gn[0]):] + strings.Join(tn[1:], "")
+			if rest == "" {
+				return tag, true, true
+			}
+			if _, ok := seasonFromTail(rest); ok {
+				if hasContainer {
+					return seasonizeName(title), false, true
+				}
+				return tag, true, true
+			}
+			if rest[0] >= '0' && rest[0] <= '9' {
+				return title, false, true
+			}
+			return tag, true, true
+		}
+		// tag 是末词的粘连后缀
+		last := tn[len(tn)-1]
+		if strings.HasSuffix(last, gn[0]) && last != gn[0] {
+			return tag, true, true
+		}
+	}
+	return "", false, false
+}
 
-// reTailSuffix 匹配标题比标签多出来的「尾数」：2 / 第二季 这类非区分性后缀。
-var reTailSuffix = regexp.MustCompile(`^(?:[0-9]{1,2}|第[0-9一二三四五六七八九十百]{1,2}季)$`)
+// seasonFromTail 判断 normalized 的尾巴是否恰好是一个季号（2 / 第2季 / 第二季），
+// 是则返回「第X季」（中文数字）。标题与标签只差一个季号时用它定名，
+// 避免 S1/S2 被并成一部剧（穿过薄雾的早晨2 → 穿过薄雾的早晨第二季）。
+func seasonFromTail(rest string) (string, bool) {
+	if rest == "" {
+		return "", false
+	}
+	if n, err := strconv.Atoi(rest); err == nil && n >= 1 && n <= 99 {
+		return "第" + intToChinese(n) + "季", true
+	}
+	if m := reSeasonTail.FindStringSubmatch(rest); m != nil {
+		if n, ok := chineseToInt(m[1]); ok && n >= 1 && n <= 99 {
+			return "第" + intToChinese(n) + "季", true
+		}
+	}
+	return "", false
+}
+
+var reSeasonTail = regexp.MustCompile(`^第?([0-9一二三四五六七八九十百]{1,2})季$`)
+
+// reSeasonSuffix 词尾是季号（「第二季」「公公的秘密藏不住第二季」「第2季」），
+// 用于判断名字里是否已有明确季号。
+var reSeasonSuffix = regexp.MustCompile(`(?:第)?[0-9一二三四五六七八九十百]{1,2}季$`)
+
+// seasonizeName 把容器标题里粘在词尾的季号统一转成「第X季」：
+// 「儿媳觉醒2」→「儿媳觉醒第二季」，「最强显示器2 原神」→「最强显示器第二季 原神」，
+// 「有五个姐姐的我 第2季」→「有五个姐姐的我 第二季」。
+// 只处理含汉字的词：带空格的英文续集序号（Squid Game 2）不受影响。
+func seasonizeName(name string) string {
+	words := strings.Fields(name)
+	// 名字里已经有明确的季号（第二季）时，粘连数字是重复的季号，
+	// 不是新信息：否则《胖哥的传奇人生2 第二季》会变成「第二季 第二季」。
+	// 这种情况直接去掉粘连数字，保留明确的季号。季号可能粘在词尾
+	// （「公公的秘密藏不住第二季」），所以按词尾判断。
+	hasSeason := false
+	for _, w := range words {
+		if reSeasonSuffix.MatchString(w) {
+			hasSeason = true
+			break
+		}
+	}
+	changed := false
+	for i, w := range words {
+		if nw, ok := seasonizeWord(w, hasSeason); ok {
+			words[i] = nw
+			changed = true
+		}
+	}
+	if !changed {
+		return name
+	}
+	return strings.Join(words, " ")
+}
+
+func seasonizeWord(w string, hasSeason bool) (string, bool) {
+	if !containsHan(w) || utf8.RuneCountInString(w) < 3 {
+		return "", false
+	}
+	// 词尾粘连数字：「儿媳觉醒2」→「儿媳觉醒第二季」；名字里已有明确季号时
+	// 数字是重复的，直接去掉（「胖哥的传奇人生2 第二季」→「胖哥的传奇人生 第二季」）。
+	if m := reGluedSeasonDigit.FindStringSubmatch(w); m != nil {
+		if hasSeason {
+			return m[1], true
+		}
+		if n, err := strconv.Atoi(m[2]); err == nil && n >= 1 && n <= 99 {
+			return m[1] + "第" + intToChinese(n) + "季", true
+		}
+	}
+	// 已是季号但用了阿拉伯数字：「第2季」→「第二季」
+	if m := reSeasonTailWord.FindStringSubmatch(w); m != nil {
+		if n, ok := chineseToInt(m[2]); ok && n >= 1 && n <= 99 {
+			return m[1] + "第" + intToChinese(n) + "季", true
+		}
+	}
+	return "", false
+}
+
+var reGluedSeasonDigit = regexp.MustCompile(`^(.+[^\d])(\d{1,2})$`)
+var reSeasonTailWord = regexp.MustCompile(`^(.+?)(?:第)([0-9一二三四五六七八九十百]{1,2})季$`)
+
+// intToChinese 1..99 → 中文数字（只用于季号归一）。
+func intToChinese(n int) string {
+	digits := []string{"", "一", "二", "三", "四", "五", "六", "七", "八", "九"}
+	switch {
+	case n <= 0 || n > 99:
+		return ""
+	case n < 10:
+		return digits[n]
+	case n == 10:
+		return "十"
+	case n < 20:
+		return "十" + digits[n-10]
+	case n%10 == 0:
+		return digits[n/10] + "十"
+	default:
+		return digits[n/10] + "十" + digits[n%10]
+	}
+}
+
+var reLeadEpisode = regexp.MustCompile(`^\s*(?:第\s*[0-9一二三四五六七八九十百千两]{1,4}\s*[集话回]|EP?\s*-?\s*[0-9]{1,4})`)
 
 // 剧名里残留的集号/范围尾巴。频道标题常写成「长生录1-10集」「教师凌辱记第二季
 // EP-2」「武侠幻想情色剧 全12」，清洗后这些尾巴会留在名字里，建出「长生录1 10」
@@ -670,7 +960,11 @@ var (
 	reNameWmTail = regexp.MustCompile(`(?i)[\s._\-·]+(?:wm|watermark(?:ed)?|水印)\s*$`)
 	// 水印/二次压制标记直接粘在名字后面的（「滴滴代操10水印」「艳母 EP4 processed」）
 	reNameWatermarkTail = regexp.MustCompile(`(?i)[\s._\-·]*(?:带?水印切片|水印版?|processed|高清版?)\s*$`)
-	reNameEpHead        = regexp.MustCompile(`^\s*(?:第\s*[0-9一二三四五六七八九十百千两]{1,4}\s*[集话期回話]|EP\s*-?\s*[0-9]{0,4})[\s._\-·]*`)
+	// 剥完平台词后剩下的独立版本词尾巴（「琼明神女录 版」「韵母攻略 版本」、
+	// 「琼明神女录 重制版」）：要求前面有分隔符；粘在词尾的（鬼父真人版、
+	// 电车之狼 漫剧版）是内容版本，保留。
+	reNameBareVersionTail = regexp.MustCompile(`[\s._\-·]+(?:版|版本|重制版?)\s*$`)
+	reNameEpHead          = regexp.MustCompile(`^\s*(?:第\s*[0-9一二三四五六七八九十百千两]{1,4}\s*[集话期回話]|EP\s*-?\s*[0-9]{0,4})[\s._\-·]*`)
 	// 紧贴通用词尾部的序号（`完整1`、`花絮2`），用于识别「垃圾词+集号」的名字。
 	reTrailingNumOnly = regexp.MustCompile(`[0-9]{1,3}\s*$`)
 	// AI 厂牌标记（「AI成人短剧」「AI短剧」「AI漫剧」）：只是频道标签，不是剧名的一部分，
@@ -678,7 +972,39 @@ var (
 	// 都剥掉。
 	reAIBrand = regexp.MustCompile(`(?i)ai\s*(?:成人短剧|成人|短剧|动漫|漫剧|生成)`)
 	// reChannelBrand 是发布频道自己的厂牌/水印名，出现在剧名里没有意义。
-	reChannelBrand = regexp.MustCompile(`(?i)(?:ygwp|cbdj|reelshort|jile\s*ai|9pm\s*成人剧厂牌|2048\s*原创(?:短剧)?|ai\s*大佬自制)[\s._\-·|@]*`)
+	reChannelBrand = regexp.MustCompile(`(?i)(?:ygwp|cbdj|reelshort|jile\s*ai|9pm\s*成人剧厂牌|2048\s*(?:原创(?:短剧)?|ai\s*(?:成人)?短剧|剧集|短剧)|ai\s*大佬自制|duanju\s*dm|ytrj|ojv)[\s._\-·|@]*`)
+	// reAtMention 频道水印 @handle（如 @DuanJuDM）：只认 @ 后跟 3 位以上
+	// 字母数字下划线，避免误伤正文里的 @ 符号；水印不是剧名的一部分。
+	reAtMention = regexp.MustCompile(`@[A-Za-z0-9_]{3,}`)
+	// reTitleBrandPrefix 标题区行首的频道/分类前缀（「动漫短剧：死灵法师…」
+	// 「AI短剧：风水天师」「👀 动漫短剧：…」）：是分类说明不是剧名，
+	// 不剥掉会把「动漫短剧」粘进剧名。只认行首，厂牌词后必须跟冒号或空白，
+	// 避免把【短剧频道】里的「短剧」当成前缀削掉一半。行首的 emoji/标点
+	// 先吃掉，但【】《》等括号不在其内，真正的容器标题不受影响。
+	reTitleBrandPrefix = regexp.MustCompile(`(?im)^[\s\p{So}\p{Mn}\p{Me}.,!?:;~～·…—-]*\s*(?:动漫短剧|ai短剧|真人短剧|成人短剧|漫剧|沙雕漫|短剧)(?:\s*[：:]|\s+)\s*`)
+	// sectionPlatforms 出现在「平台+分类」型标题里的平台名前缀。
+	// reTitleSectionPrefix 标题区行首的「平台+分类」/营销前缀
+	// （「黄果热剧 极品家丁」「全网首发 琼明神女录 黄豆版」「香蕉热剧
+	// 章若楠和她的姐妹们」）：前面是频道栏目名不是剧名，不剥掉会把栏目名
+	// 粘进剧名，甚至整部剧就叫「黄果热剧」。只认行首，前缀后必须跟冒号
+	// 或空白，避免误伤以这些字开头的真剧名。循环剥（「全网首发 黄果热剧
+	// 极品家丁」这种叠了两层的前缀要剥干净）。
+	reTitleSectionPrefix = regexp.MustCompile(`(?i)^[\s\p{So}\p{Mn}\p{Me}.,!?:;~～·…—-]*\s*(?:(?:黄果|黄豆|香蕉|红果|黄桃|野果|荔枝|芒果|番茄)?(?:热剧|热更剧?|新热剧|热播剧?|热播榜|热更榜)|全网(?:首发|独播|热播|首播|独家)|首发|独播|独家)(?:\s*[：:]|\s+)\s*`)
+	// reSectionCategoryName 整名就是「平台+分类」/裸版本词/营销前缀时不是剧名：
+	// 「黄果热剧」「香蕉热更」「黄果版」「全网首发」这类名字只有栏目/版本信息，
+	// 没有剧名。匹配的是归一化后的整名（Normalize 掉空格/繁简后）。
+	reSectionCategoryName = regexp.MustCompile(`^(?:(?:黄果|黄豆|香蕉|红果|黄桃|野果|荔枝|芒果|番茄)?(?:热剧|热更剧?|新热剧|热播剧?|热播榜|热更榜|新剧|首播|首发|短剧)|(?:黄果|黄豆|香蕉|红果|黄桃|野果|荔枝|芒果|番茄)(?:版|版本|漫剧版|魔改版)|全网(?:首发|独播|热播|首播|独家))$`)
+	// reNumberBrandName 整名只有数字（「1」「2048」）或「数字+剧集」（「2048剧集」）
+	// 不是剧名：2048 是出品方/厂牌号（2048原创/AI短剧），「剧集」是栏目词；
+	// 剥掉厂牌后只剩集号时（「2048 AI短剧 1.mp4」→「1」），编号也不是剧名。
+	// 每次同步都有新的 2048 视频进库，名字是栏目词时它们全被糊进同一部
+	// 假剧，每更一次多一集。真剧名带 2048 的（「韵母攻略 2048版」）
+	// 不受影响：那是「剧名 + 版本」，整名不是 2048。
+	reNumberBrandName = regexp.MustCompile(`^(?:[0-9０-９]+(?:剧集)?)$`)
+	// 榜单徽章尾巴：标题行后面单独一行的「红果短剧热播榜9000万热度」会并进剧名
+	// （实测：穿越八零 我把娘俩宠成宝 红果短剧热播榜9000万热度），剥掉。
+	// 平台名可变，热播榜+数字+万热度是固定格式。
+	reRankingBadgeTail = regexp.MustCompile(`\s*(?:红果|黄果|黄豆|黄桃|野果|番茄)?(?:短剧)?热播榜[0-9０-９]+万热度\s*$`)
 	// 文件名末尾的营销标签（「…_家庭伦理连续剧_黑料718」）：与剧情无关，剥掉。
 	reNamePromoTail = regexp.MustCompile(`(?i)[\s._\-·]*(?:家庭伦理连续剧|伦理连续剧|连续剧|黑料[0-9]{0,4}|美图视频消除|视频消除|完结撒花|荔枝短剧|野果短剧|黄瓜短剧|黄果短剧|原创最新都市|免费(?:在线)?观看|在线观看|在线看|免费|91成人(?:短剧)?|91视频|成人视频|短剧版)\s*$`)
 	// 采集站文件名的分段尾巴：「狂飙｜AI短剧在线观看｜香蕉短剧」——竖线后面
@@ -725,6 +1051,7 @@ func TrimNameNoise(name string, dropHead bool) string {
 		}
 		n = reNameWmTail.ReplaceAllString(n, "")
 		n = reNamePromoTail.ReplaceAllString(n, "")
+		n = reNameBareVersionTail.ReplaceAllString(n, "")
 		// 水印/压制词直接粘着名字时也剥掉，但剥完至少留 2 个字，
 		// 避免把「水印工具」这类业务词削成残字。
 		if w := reNameWatermarkTail.ReplaceAllString(n, ""); w != n && utf8.RuneCountInString(strings.TrimSpace(w)) >= 2 {
@@ -746,6 +1073,105 @@ func TrimNameNoise(name string, dropHead bool) string {
 // 不是剧名）。例如「第3集 全系列完整版」。
 func isEpisodeishTitle(title string) bool {
 	return reLeadEpisode.MatchString(title)
+}
+
+// reHeadTailMarker 「名字+空格」取剧名时，空格后须以这些标记开头：
+// 集号（第N集/S1E1/EP12/E12/#12/裸1-3位数字）、完结/状态词
+// （最/完/全/更新/连载/预告/花絮/片花/正片/合集/抢先看）、
+// 分段标记（上/下）、画质词。借鉴 Python 版 _SERIES_TAIL_MARKER。
+var reHeadTailMarker = regexp.MustCompile(`(?i)^(?:` +
+	`第\s*(?:[0-9]|[一二三四五六七八九十百]+)\s*[集话期章]` +
+	`|S[0-9]+\s*E\s*[0-9]+` +
+	`|\bEP\s*[._-]?\s*[0-9]+` +
+	`|\bE\s*[0-9]+\b` +
+	`|#\s*[0-9]+` +
+	// 裸 1-3 位数字：后跟分隔符/集号单位/串尾才算集号；4 位数字（2024 年份）
+	// 因第 4 位数字挡住所有分支而匹配不上（RE2 不支持 (?!\d)，靠回溯实现）。
+	`|[0-9]{1,3}(?:\s|[集话期章]|$|[.\-_])` +
+	`|最|完|全|更新|连载|预告|花絮|片花|正片|合集|抢先看` +
+	`|[上下](?:\s|$|[集篇话部半])` +
+	`|(?:4k|2k|1080p?|720p?|480p?|360p?|fhd|uhd|hd|蓝光|超清|高清|标清|流畅)(?:\s|$|[.\-_])` +
+	`)`)
+
+// reHeadEpMarker 头段里本身含集号标记时不采纳（头段不是纯剧名）。
+// RE2 不支持 (?<!…)，用 \b 词边界代替（KEEP12 里的 EP 前无词边界）。
+var reHeadEpMarker = regexp.MustCompile(`(?i)(?:第\s*(?:[0-9]|[一二三四五六七八九十百]+)\s*[集话期章]|S[0-9]+\s*E\s*[0-9]+|\bEP\s*[._-]?\s*[0-9]+|\bE\s*[0-9]+\b|#\s*[0-9]+)`)
+
+// headQualityWords 头段是画质/编码词时不采纳（不是剧名）。
+var headQualityWords = map[string]bool{
+	"4k": true, "2k": true, "1080p": true, "1080": true, "720p": true, "720": true,
+	"480p": true, "480": true, "360p": true, "360": true, "hd": true, "fhd": true,
+	"uhd": true, "bluray": true, "hevc": true, "x264": true, "x265": true,
+}
+
+var (
+	// 开头的 […] 字幕组段与 #话题词（最多剥 3 轮）。
+	reHeadLeadBracket = regexp.MustCompile(`^(?:\s*[\(\[【（][^\)\]】）]*[\)\]】）]\s*)+`)
+	reHeadLeadTag     = regexp.MustCompile(`^(?:#\s*\S+\s*)+`)
+	// 头段里的 #话题词。
+	reHeadTag = regexp.MustCompile(`#\s*\S+`)
+	// 头段末尾的分隔符+数字（集号）。
+	reHeadTrailNum = regexp.MustCompile(`[\s\-_–—－~～·•]+[0-9]+\s*[上下集话期章]?[\s\-_–—－~～·•]*$`)
+	// 非字母数字（全角/半角标点、装饰符号）都去掉。
+	reHeadNonWord = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+)
+
+// headName 「名字+空格」取剧名（借鉴 Python 版 _series_key_head）：
+// 标题是「剧名 第10集」「剧名 完结」「剧名 合集」这种「名字 + 标记」时，
+// 空格后的内容不是剧名的一部分，直接取空格前那段当剧名。
+// 只认空格后是集号/状态/画质标记的情况；「斗破 苍穹」「阳光合租屋 暧昧同居」
+// 这种多词剧名/副标题不受影响（空格后不是标记，返回 ""）。
+// 返回的是显示用的原字头段（不做小写/去标点归一化，归一化由 Normalize 做）。
+// 返回 "" 表示不适用。
+func headName(s string) string {
+	t := strings.TrimSpace(s)
+	for i := 0; i < 3; i++ {
+		t2 := reHeadLeadBracket.ReplaceAllString(t, "")
+		t2 = reHeadLeadTag.ReplaceAllString(t2, "")
+		t2 = strings.TrimSpace(t2)
+		if t2 == t {
+			break
+		}
+		t = t2
+	}
+	parts := strings.SplitN(t, " ", 2)
+	if len(parts) < 2 {
+		return ""
+	}
+	head, tail := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if head == "" || tail == "" {
+		return ""
+	}
+	if !reHeadTailMarker.MatchString(tail) {
+		return ""
+	}
+	head = reHeadTag.ReplaceAllString(head, "")
+	// 头段末尾的分隔符+数字是集号（「幻影神宗-01 1080P」里的 -01）：去掉；
+	// 紧贴头段的数字是剧名的一部分（「仙逆2」不去）。
+	head = reHeadTrailNum.ReplaceAllString(head, "")
+	head = strings.TrimSpace(head)
+	if head == "" {
+		return ""
+	}
+	// 校验用归一化形式：纯数字、画质词、头段自带集号标记时不采纳。
+	norm := strings.ToLower(reHeadNonWord.ReplaceAllString(head, ""))
+	if norm == "" {
+		return ""
+	}
+	allDigit := true
+	for _, r := range norm {
+		if r < '0' || r > '9' {
+			allDigit = false
+			break
+		}
+	}
+	if allDigit || headQualityWords[norm] {
+		return ""
+	}
+	if reHeadEpMarker.MatchString(head) {
+		return ""
+	}
+	return head
 }
 
 // tagInBody 判断标签名是否也出现在正文（不含 # 号的普通文本）里，
@@ -922,7 +1348,7 @@ func titleBeforeTag(rawText, title, tag string) bool {
 // 一堆互不相干的视频糊成一部「剧」，列表里就会出现「露脸」「极品」这种条目。
 var genreWords = map[string]bool{
 	"真人": true, "剧情": true, "剧情向": true, "明星": true, "熟女": true, "绿帽": true,
-	"国漫": true, "动漫": true, "动画": true, "禁忌": true, "调教": true, "反差": true,
+	"国漫": true, "动漫": true, "动画": true, "沙雕漫": true, "禁忌": true, "调教": true, "反差": true,
 	"人妻": true, "淫妻": true, "御姐": true, "出轨": true, "ntr": true, "擦边": true,
 	"伦理": true, "百合": true, "女同": true, "奇幻": true, "师生": true, "乱伦": true,
 	"穿越": true, "古风": true, "媚黑": true, "姐弟": true, "修仙": true, "古装": true,
@@ -974,14 +1400,16 @@ var genreWords = map[string]bool{
 }
 
 // isGenericTag 过滤无分类意义的标签：泛化词、AI 水印、厂牌名与文件名碎片
-func isGenericTag(t string) bool { return genreWords[strings.ToLower(strings.TrimSpace(t))] }
+// （走 Normalize：繁体标签 #懸疑 同样命中简体词表）。
+func isGenericTag(t string) bool { return genreWords[Normalize(t)] }
 
 // IsGenreWord 判断一个词是不是「题材/分类」泛词，而不是具体剧名。
 //
 // 定名、历史数据改名、标签清理共用同一张词表：像 #美少女 / #剑灵 这种
 // 「题材 + 元素」混在同一行标签里的帖子，靠它把题材词剔掉、留下真正的剧名。
+// （走 Normalize：繁体词 懸疑/甜寵 同样命中简体词表）。
 func IsGenreWord(s string) bool {
-	return genreWords[strings.ToLower(strings.TrimSpace(s))]
+	return genreWords[Normalize(s)]
 }
 
 // IsAdCaption 判断整条 caption 是不是「预告片 + 拉人进付费群」的引流帖。
@@ -1005,11 +1433,21 @@ func IsJunkShowName(name string) bool {
 	if name == "" {
 		return true
 	}
-	if genreWords[strings.ToLower(name)] || genreWords[Normalize(name)] {
+	// 查词表走 Normalize：繁体「懸疑」「預告片」同样命中简体词表
+	if genreWords[Normalize(name)] {
+		return true
+	}
+	// 整名就是「平台+分类」/裸版本词/营销前缀（「黄果热剧」「黄果版」
+	// 「全网首发」）：只有栏目/版本信息，没有剧名。
+	if reSectionCategoryName.MatchString(Normalize(name)) {
+		return true
+	}
+	// 整名只有厂牌号「2048」或「数字+剧集」（「2048剧集」）：不是剧名。
+	if reNumberBrandName.MatchString(Normalize(name)) {
 		return true
 	}
 	// 「正片」「花絮」「预告片」这类不是剧名的通用词（精确匹配，不误伤含这些字的真剧名）
-	if junkExactNames[strings.ToLower(name)] || junkExactNames[Normalize(name)] {
+	if junkExactNames[Normalize(name)] {
 		return true
 	}
 	// 「第一」「第二集」这类只有集号的名字不是剧名
@@ -1030,18 +1468,23 @@ func IsJunkShowName(name string) bool {
 	// 通用词或分类词后面直接粘序号的（文件名 `完整1.mp4`、`偷窥4.mp4`），
 	// 剥掉尾号再看原词；带分隔符的裸数字已被 TrimNameNoise 处理。
 	if bare := reTrailingNumOnly.ReplaceAllString(name, ""); bare != name &&
-		(junkExactNames[strings.ToLower(bare)] || genreWords[strings.ToLower(bare)]) {
+		(junkExactNames[Normalize(bare)] || genreWords[Normalize(bare)]) {
 		return true
 	}
 	// 「ygwp 竖屏」这类「作者/厂牌 + 画幅说明」的名字：空格后的尾词本身就是分类词
 	if i := strings.LastIndex(name, " "); i > 0 {
 		tail := strings.TrimSpace(name[i+1:])
 		// 单字尾词（「风流御厨 下」的「下」）是正常续集写法，不按分类词处理
-		if utf8.RuneCountInString(tail) >= 2 && (genreWords[tail] || genreWords[strings.ToLower(tail)]) {
+		if utf8.RuneCountInString(tail) >= 2 && genreWords[Normalize(tail)] {
 			return true
 		}
 	}
 	if reAdCTA.MatchString(name) {
+		return true
+	}
+	// 广告词（菠菜/投注/推广/机场/币圈/约炮…）：整名含广告词就不是剧名。
+	// 子串剥离已在 cleanName 里做过，这里是兜底（名字从 #标签 或别名来时）。
+	if isAdKeyword(name) {
 		return true
 	}
 	// 剥掉广告尾巴后什么都不剩 → 整名都是广告
@@ -1070,17 +1513,27 @@ func IsNonDramaSingleName(name string) bool {
 // isJunkTag 过滤无分类意义的标签：泛化词、AI 水印、厂牌名与文件名碎片
 func isJunkTag(t string) bool {
 	lower := strings.ToLower(t)
-	// AI 相关（真人ai、ai原创、aigc、aiart…）与短剧泛化词
-	if strings.Contains(lower, "ai") || strings.Contains(t, "短剧") {
+	// 中文词走繁简折叠后的形式：繁体标签 #黃豆 #原創 同样命中
+	folded := Normalize(t)
+	// AI 相关（真人ai、ai原创、aigc、aiart…）与短剧泛化词。
+	// 只认词首/词尾的 ai：旧实现用 Contains("ai") 会把
+	// taiwan / said / maintain 这类含 ai 的正常词也当成 AI 标签滤掉。
+	if lower == "ai" || strings.HasPrefix(lower, "ai") || strings.HasSuffix(lower, "ai") ||
+		strings.Contains(folded, "短剧") {
 		return true
 	}
-	// 厂牌/频道水印：黄豆、黄果、魔改系列，各种传媒工作室
-	if strings.Contains(t, "黄豆") || strings.Contains(t, "黄果") ||
-		strings.Contains(t, "魔改") || strings.Contains(t, "传媒") {
+	// 厂牌/频道水印：黄豆、黄果、魔改系列，各种传媒工作室，红果短剧平台
+	if strings.Contains(folded, "黄豆") || strings.Contains(folded, "黄果") ||
+		strings.Contains(folded, "红果") || strings.Contains(folded, "魔改") ||
+		strings.Contains(folded, "传媒") || strings.Contains(folded, "爆剧") {
 		return true
 	}
 	// 营销/状态词：原创声明、连载状态、内部群引流
-	if strings.Contains(t, "原创") || strings.Contains(t, "连载") || strings.Contains(t, "内群") {
+	if strings.Contains(folded, "原创") || strings.Contains(folded, "连载") || strings.Contains(folded, "内群") {
+		return true
+	}
+	// 广告词（菠菜/投注/推广/机场/币圈/约炮…）：#百家乐 这类标签不能当剧名。
+	if isAdKeyword(t) {
 		return true
 	}
 	// 文件名碎片：watermarked 残留、_ep2 长尾、下划线开头
@@ -1092,6 +1545,12 @@ func isJunkTag(t string) bool {
 	case "9pm", "black128x", "犬九", "joioio_犬九", "icicis", "pupuwaifu", "噗噗",
 		"老虎菜", "kenny", "kennys548534", "糖心", "单体作品", "原档无水", "花少母带",
 		"泰剧", "欧美版", "吃瓜", "写实", "落地", "asmr", "采耳", "pmv", "出差":
+		return true
+	}
+	// 纯中文的精确名单同样走繁简折叠（#泰劇 / #歐美版）
+	switch folded {
+	case "犬九", "噗噗", "老虎菜", "糖心", "单体作品", "原档无水", "花少母带",
+		"泰剧", "欧美版", "吃瓜", "写实", "落地", "采耳", "出差":
 		return true
 	}
 	return false
@@ -1214,6 +1673,36 @@ func extractEpisodeEx(text string, allowLoose bool) (ep, epEnd, startIdx int, ok
 			add(n, n, m[0])
 		}
 	}
+	// 逗号并列的多集声明（「第16集，第17集」「第1集，第2集，第3集」）：
+	// 是一组相册的连续多集，合并成一个范围候选，供 ResolveSized 按组内
+	// 序号分集；否则只取首集，其余视频会被记成同一集的分段。
+	// 「第16、17集」这种第二项不带「第」/「集」的写法也一并处理；
+	// 只合并连续编号（17 = 16+1），不连续的「第3、9集」不是范围。
+	for _, m := range reEPListBare.FindAllStringSubmatchIndex(text, -1) {
+		n, _ := strconv.Atoi(text[m[2]:m[3]])
+		e, _ := strconv.Atoi(text[m[4]:m[5]])
+		if e == n+1 {
+			add(n, e, m[0])
+		}
+	}
+	items := reEPItem.FindAllStringSubmatchIndex(text, -1)
+	for i := 0; i < len(items); {
+		j := i
+		for j+1 < len(items) {
+			if !reEPListSep.MatchString(text[items[j][1]:items[j+1][0]]) {
+				break
+			}
+			j++
+		}
+		if j > i {
+			if first, ok1 := chineseToInt(text[items[i][2]:items[i][3]]); ok1 {
+				if last, ok2 := chineseToInt(text[items[j][2]:items[j][3]]); ok2 && last == first+(j-i) {
+					add(first, last, items[i][0])
+				}
+			}
+		}
+		i = j + 1
+	}
 	// 正常候选里取最靠前的；只有进度说明时才退回进度里的数字
 	if best, found := earliestEp(cands, false); found {
 		return best.ep, best.end, best.idx, true, false
@@ -1263,7 +1752,9 @@ func earliestEp(cands []epCandidate, onlyProgress bool) (epCandidate, bool) {
 		if c.progress != onlyProgress {
 			continue
 		}
-		if !found || c.idx < best.idx {
+		// 同一起点时取更宽的范围（「第16集，第17集」的范围候选与
+		// 单集候选同一起点，范围更能代表这组视频）。
+		if !found || c.idx < best.idx || (c.idx == best.idx && c.end > best.end) {
 			best, found = c, true
 		}
 	}
@@ -1273,10 +1764,12 @@ func earliestEp(cands []epCandidate, onlyProgress bool) (epCandidate, bool) {
 func validEp(n int) bool { return n >= 1 && n <= 999 }
 
 func cleanName(s string) string {
-	s = reBrackets.ReplaceAllString(s, " ")
+	s = stripNoiseBrackets(s)
 	// 文件名分隔符归一为空格，保证 \b 词边界能匹配 _merge/_mp4 等
 	s = strings.NewReplacer("_", " ", "-", " ", ".", " ").Replace(s)
+	s = stripPlatformBrand(s)
 	s = reNoise.ReplaceAllString(s, " ")
+	s = stripAdKeywords(s)
 	s = reAdTail.ReplaceAllString(s, " ")
 	s = stripEmojis(s)
 
@@ -1289,6 +1782,97 @@ func cleanName(s string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// bracketNoiseWords 是括号里只剩这些词时，整个括号算噪声：
+// 预告/花絮/正片/全集是内容形态词，连载中/已完结是状态词，独家/首播/
+// 热播/合集/短剧是频道营销词，肉戏/床戏/吻戏/激情/香艳是场景描述词
+// （不是副标题）；画质与版本词（完整版/高清/…）走 reNoise。
+// 平台词（黄果/黄豆/红果/…）也在这里清掉，免得「红果短剧热播榜」
+// 之类的徽章残留平台名前缀。
+var bracketNoiseWords = []string{
+	"预告", "花絮", "正片", "全集", "连载中", "已完结", "独家", "首播",
+	"热播", "热播榜", "热度", "合集", "短剧", "完整", "删减", "未删", "无删", "抢先",
+	"肉戏", "床戏", "吻戏", "激情", "香艳",
+	"黄果", "黄豆", "红果", "黄桃", "野果",
+}
+
+// reBracketNum 括号里的数字与数量单位（9000万热度里的 9000万）：
+// 徽章类括号去掉噪声词后往往只剩数字，去掉数字再判空。
+var reBracketNum = regexp.MustCompile(`[0-9０-９万千亿]+`)
+
+// stripNoiseBrackets 只去掉噪声括号，实质副标题留下来：
+// 「道之触（合欢宗）」→「道之触 合欢宗」；「xxx（完整版）」→「xxx」；
+// 「xxx（2024）」→「xxx」；「xxx（第一季）」→「xxx 第一季」。
+// 括号内容超过 10 字的大概率是简介/描述，也去掉。
+// 保留下来的括号内容随后还会过一遍 reNoise，里面的噪声词照样清掉。
+func stripNoiseBrackets(s string) string {
+	return reBrackets.ReplaceAllStringFunc(s, func(m string) string {
+		r := []rune(m)
+		if len(r) < 2 {
+			return " "
+		}
+		inner := strings.TrimSpace(string(r[1 : len(r)-1]))
+		if isNoiseBracket(inner) {
+			return " "
+		}
+		return " " + inner + " "
+	})
+}
+
+// isNoiseBracket 判断括号内容是不是噪声。
+func isNoiseBracket(inner string) bool {
+	if inner == "" {
+		return true
+	}
+	if len([]rune(inner)) > 10 {
+		return true
+	}
+	// 纯数字（年份、编号）不是副标题。
+	allDigit := true
+	for _, r := range inner {
+		if !unicode.IsDigit(r) {
+			allDigit = false
+			break
+		}
+	}
+	if allDigit {
+		return true
+	}
+	if reBracketEp.MatchString(inner) {
+		return true
+	}
+	// 频道/营销垃圾词（reBracketJunk 已有的表）：短剧频道、会员、广告……
+	if reBracketJunk.MatchString(inner) {
+		return true
+	}
+	// 去掉所有噪声词与数字后什么都不剩，说明括号里全是噪声。
+	rest := reNoise.ReplaceAllString(inner, " ")
+	for _, w := range bracketNoiseWords {
+		rest = strings.ReplaceAll(rest, w, " ")
+	}
+	rest = reBracketNum.ReplaceAllString(rest, " ")
+	rest = strings.Join(strings.Fields(rest), "")
+	if rest == "" {
+		return true
+	}
+	// 只剩裸「版/版本」也算噪声（如「合集版」去掉合集只剩「版」）；
+	// 但带平台名的版本标记（「黄果版」）是版本信息，保留。
+	if rest == "版" || rest == "版本" || rest == "重制版" {
+		return !strings.Contains(inner, "黄果") && !strings.Contains(inner, "黄豆") &&
+			!strings.Contains(inner, "红果") && !strings.Contains(inner, "黄桃") &&
+			!strings.Contains(inner, "野果")
+	}
+	return false
+}
+
+// stripPlatformBrand 只剥符合边界条件的平台词，见 rePlatformBrandVersion /
+// rePlatformBrandToken 的注释。
+func stripPlatformBrand(s string) string {
+	s = rePlatformBrandShort.ReplaceAllString(s, " ")
+	s = rePlatformBrandVersion.ReplaceAllString(s, "$2")
+	s = rePlatformBrandToken.ReplaceAllString(s, "$1$3")
+	return s
 }
 
 func stripEmojis(s string) string {

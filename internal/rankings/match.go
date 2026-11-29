@@ -35,12 +35,20 @@ func cleanRankTitle(s string) string {
 // titleVariants 生成用于匹配的归一化变体。
 // 例：「我的岳母苏沛真（完整版）」→ [我的岳母苏沛真完整版 我的岳母苏沛真]
 func titleVariants(s string) []string {
-	return buildVariants(s, decorationSuffixes, nil)
+	return buildVariants(s, decorationSuffixes, nil, true)
+}
+
+// decoVariants 只去括号/去后缀/去集数尾巴的变体，不去季数：
+// 季数是内容，去掉会把不同季的剧认成同一部（「某剧」→「某剧第二季」）。
+// 反向匹配（本地低可信度名 → 榜单正确名）用它做精确命中，季数必须对得上。
+func decoVariants(s string) []string {
+	return buildVariants(s, decorationSuffixes, nil, false)
 }
 
 // buildVariants 变体生成核心，供无规则（titleVariants）与用户规则
 // （rules.variants）共用：正则替换 → 去括号装饰 → 循环去尾词 → 去集数尾巴 → 季数变体。
-func buildVariants(s string, strip []string, replaces []compiledReplace) []string {
+// seasonVariant=false 时不加季数变体（见 decoVariants）。
+func buildVariants(s string, strip []string, replaces []compiledReplace, seasonVariant bool) []string {
 	base := cleanRankTitle(s)
 	if base == "" {
 		return nil
@@ -83,13 +91,16 @@ func buildVariants(s string, strip []string, replaces []compiledReplace) []strin
 		cur = next
 		add(cur)
 	}
-	// 季数单独处理：先按「带季」精确匹配，匹配不到再用「去季」兜底
-	if loc := reTailSeason.FindStringIndex(cur); loc != nil {
-		add(cur[:loc[0]])
-	}
-	if cur != base {
-		if loc := reTailSeason.FindStringIndex(base); loc != nil {
-			add(base[:loc[0]])
+	// 季数单独处理：先按「带季」精确匹配，匹配不到再用「去季」兜底。
+	// 反向匹配不加季数变体（seasonVariant=false）：季数是内容。
+	if seasonVariant {
+		if loc := reTailSeason.FindStringIndex(cur); loc != nil {
+			add(cur[:loc[0]])
+		}
+		if cur != base {
+			if loc := reTailSeason.FindStringIndex(base); loc != nil {
+				add(base[:loc[0]])
+			}
 		}
 	}
 	return out
@@ -100,7 +111,7 @@ func (rs *compiledRules) variants(s string) []string {
 	if rs == nil {
 		return titleVariants(s)
 	}
-	return buildVariants(s, rs.strip, rs.replaces)
+	return buildVariants(s, rs.strip, rs.replaces, true)
 }
 
 type showEntry struct {
@@ -110,7 +121,7 @@ type showEntry struct {
 
 type showIndex struct {
 	// rules 当前生效的用户规则；nil 表示内置默认（历史行为）。
-	rules *compiledRules
+	rules   *compiledRules
 	entries []*showEntry
 	// byExact 完整归一化名；byLoose 去掉「合集/完整版/第 N 季」等装饰后的名字。
 	// 分开存是为了优先命中完整名：库里同时有「某剧」和「某剧第二季」时，
@@ -306,6 +317,8 @@ func diceGrams(ag map[string]int, aLen int, bg map[string]int, bLen int) float64
 }
 
 // matchBoard 把一份榜单匹配到本地库；同一部剧在榜里出现多次只保留名次最高的一次。
+// Rank 保留榜单原名次（推荐聚合与榜单封面都按它算）；Seq 是匹配后重新编的序号，
+// 榜单页按它显示——没匹配上的条目被隐藏后，原名次会断点（第 1 名没命中就从第 4 名开始）。
 func matchBoard(items []Item, idx *showIndex) []MatchedItem {
 	out := make([]MatchedItem, 0, len(items))
 	seen := make(map[int64]bool, len(items))
@@ -323,12 +336,16 @@ func matchBoard(items []Item, idx *showIndex) []MatchedItem {
 			Title: it.Title,
 			Heat:  it.Heat,
 			URL:   it.URL,
+			Cover: it.Cover,
 			Show:  sh,
 			score: score,
 		})
 	}
 	// 名次必须保持榜单原顺序（已按 rank 升序）
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Rank < out[j].Rank })
+	for i := range out {
+		out[i].Seq = i + 1
+	}
 	return out
 }
 
@@ -351,4 +368,74 @@ func abs(a int) int {
 		return -a
 	}
 	return a
+}
+
+// MatchBoardTitle 反向匹配：在全部榜单标题里找与 name 最像的一个，
+// 返回榜单标题与相似度（0–1）。低可信度剧名靠它找回正确名；
+// 没有任何榜单标题时返回空标题与 0。
+//
+// 匹配分三档：完整名精确命中得 1.0；变体（去括号/去后缀/去集数尾巴，
+// 不去季数）精确命中得 1.0；否则用 Dice 二元组相似度，长度差太大直接
+// 跳过（避免长标题吃掉短标题）。阈值由调用方定：自动改名要 ≥0.85，
+// 设置页的「榜单建议」≥0.6 即可展示。
+func (s *Service) MatchBoardTitle(name string) (string, float64) {
+	snap := s.Snapshot()
+	norm := parser.Normalize(name)
+	if norm == "" {
+		return "", 0
+	}
+	// 收集全部榜单标题（去重，归一化后仍为空的跳过）。
+	seen := map[string]bool{}
+	titles := make([]string, 0, 256)
+	for _, b := range snap.Boards {
+		for _, it := range b.Items {
+			if it.Title == "" || seen[it.Title] {
+				continue
+			}
+			seen[it.Title] = true
+			titles = append(titles, it.Title)
+		}
+	}
+	if len(titles) == 0 {
+		return "", 0
+	}
+	// a) 完整归一化名精确命中。
+	for _, t := range titles {
+		if parser.Normalize(t) == norm {
+			return t, 1
+		}
+	}
+	// b) 变体精确命中（去括号/去后缀/去集数尾巴，不去季数：季数是内容，
+	// 「某剧」不能认成榜单上的「某剧第二季」，反过来也不行；季数对不上的
+	// 留给设置页的榜单建议，由用户人工判断）。
+	variants := decoVariants(name)
+	for _, t := range titles {
+		for _, bv := range decoVariants(t) {
+			for _, v := range variants {
+				if bv == v {
+					return t, 1
+				}
+			}
+		}
+	}
+	// c) Dice 模糊匹配。
+	keyRunes := []rune(norm)
+	keyGrams := bigrams(norm)
+	best := ""
+	bestScore := 0.0
+	for _, t := range titles {
+		tn := parser.Normalize(t)
+		if tn == "" {
+			continue
+		}
+		nameRunes := []rune(tn)
+		if abs(len(nameRunes)-len(keyRunes)) > maxInt(3, len(keyRunes)/3) {
+			continue
+		}
+		if score := diceGrams(keyGrams, len(keyRunes), bigrams(tn), len(nameRunes)); score > bestScore {
+			bestScore = score
+			best = t
+		}
+	}
+	return best, bestScore
 }

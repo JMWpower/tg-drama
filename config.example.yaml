@@ -6,8 +6,10 @@ telegram:
   # 多套部署共用同一凭证可能触发限流（API_ID_PUBLISHED_FLOOD），被限时可换自己的。
   # api_id: 2040
   # api_hash: "b18441a1ff607e10a989891a5462e627"
-  # 代理地址，支持 socks5:// 或 http://，家里网络直连 TG 失败时填写；不需要代理则留空
-  proxy: "socks5://127.0.0.1:7890"
+  # 代理地址，支持 socks5:// 或 http://，家里网络直连 TG 失败时填写；不需要代理则留空。
+  # 默认注释掉：以前这里默认填了 socks5://127.0.0.1:7890，没有代理的机器
+  # 照抄这份示例就会直接连不上 Telegram。
+  # proxy: "socks5://127.0.0.1:7890"
   # 主连接传输方式：
   #   auto（默认）优先 wss://*.web.telegram.org/apiws，失败回退 DC IP 直连；
   #   tcp 优先 DC IP 直连——配了代理时推荐：握手不带浏览器指纹，与上报的

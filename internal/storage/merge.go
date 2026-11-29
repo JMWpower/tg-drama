@@ -121,8 +121,10 @@ FROM shows sh WHERE sh.norm_name = ?`, norm).Scan(&targetID, &playable); qerr !=
 }
 
 // DeleteEmptyEpisodes 删除没有任何来源的剧集（合并/重建可能留下空集，导致集数虚高）
+// NOT EXISTS 比 NOT IN (SELECT DISTINCT ...) 快：能走 idx_sources_episode，
+// 且 episode_id 是 NOT NULL 列，两者语义一致。
 func (d *DB) DeleteEmptyEpisodes() error {
-	res, err := d.db.Exec(`DELETE FROM episodes WHERE id NOT IN (SELECT DISTINCT episode_id FROM sources)`)
+	res, err := d.db.Exec(`DELETE FROM episodes WHERE NOT EXISTS (SELECT 1 FROM sources s WHERE s.episode_id = episodes.id)`)
 	if err != nil {
 		return err
 	}
@@ -153,24 +155,24 @@ DELETE FROM show_tags WHERE tag_id IN (
 	}
 	// 删除不再被任何短剧引用的标签
 	if _, err := d.db.Exec(`
-DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM show_tags)`); err != nil {
+DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM show_tags st WHERE st.tag_id = tags.id)`); err != nil {
 		return err
 	}
 	return nil
 }
 
 // CleanupEmptyShows 删除既无剧集也无预览图的空壳短剧（历史合并/重建残留）
+// NOT EXISTS 替代 NOT IN (UNION ...)：UNION 要先物化去重全表，
+// EXISTS 找到第一条就停，还能走 episodes/show_id 与 show_photos 的索引。
 func (d *DB) CleanupEmptyShows() error {
 	if _, err := d.db.Exec(`
-DELETE FROM show_tags WHERE show_id NOT IN (
-SELECT DISTINCT show_id FROM episodes
-UNION SELECT DISTINCT show_id FROM show_photos)`); err != nil {
+DELETE FROM show_tags WHERE NOT EXISTS (SELECT 1 FROM episodes e WHERE e.show_id = show_tags.show_id)
+  AND NOT EXISTS (SELECT 1 FROM show_photos p WHERE p.show_id = show_tags.show_id)`); err != nil {
 		return err
 	}
 	res, err := d.db.Exec(`
-DELETE FROM shows WHERE id NOT IN (
-SELECT DISTINCT show_id FROM episodes
-UNION SELECT DISTINCT show_id FROM show_photos)`)
+DELETE FROM shows WHERE NOT EXISTS (SELECT 1 FROM episodes e WHERE e.show_id = shows.id)
+  AND NOT EXISTS (SELECT 1 FROM show_photos p WHERE p.show_id = shows.id)`)
 	if err != nil {
 		return err
 	}

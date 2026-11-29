@@ -91,8 +91,27 @@ func (s *Service) ingestMessage(ctx context.Context, c *storage.Chat, msg *tg.Me
 	if msg.GroupedID != 0 && strings.TrimSpace(groupCaption) != "" {
 		caps[msg.GroupedID] = groupCaption
 	}
-	_, err := s.ingestPage(ctx, c, []*tg.Message{msg}, caps)
+	_, err := s.ingestPage(ctx, c, []*tg.Message{msg}, caps, true)
 	return err
+}
+
+// docFileName 取视频文档的文件名（守卫与 buildPending 共用）。
+func docFileName(doc *tg.Document) string {
+	for _, attr := range doc.Attributes {
+		if a, ok := attr.(*tg.DocumentAttributeFilename); ok {
+			return a.FileName
+		}
+	}
+	return ""
+}
+
+// guardText 守卫用的待检文本：视频消息的有效文案（本条没有时取同组相册 caption）+ 文件名。
+func guardText(msg *tg.Message, groupCaption string, doc *tg.Document) string {
+	text := msg.Message
+	if strings.TrimSpace(text) == "" && msg.GroupedID != 0 {
+		text = groupCaption
+	}
+	return text + " " + docFileName(doc)
 }
 
 // ingestPage 按 message_id 升序把一页消息入库，返回新增媒体条目数。
@@ -100,7 +119,9 @@ func (s *Service) ingestMessage(ctx context.Context, c *storage.Chat, msg *tg.Me
 // 与逐条入库相比做了三件事：①整页消息共用一个数据库事务（实测 700µs/条 →
 // 100µs/条）②已入库消息、相册成员数、剧名索引都批量预取到内存 ③封面/预览图
 // 下载移到后台协程池，不再阻塞同步。msgs 必须是升序，相册分段编号依赖这个顺序。
-func (s *Service) ingestPage(ctx context.Context, c *storage.Chat, msgs []*tg.Message, caps map[int64]string) (int, error) {
+// guard=true 时启用入库守卫（频道同步/补拉/实时更新走这里；搜索补集不启用，
+// 用户主动要补的那部剧不该因为缺标签就关掉整个频道）。
+func (s *Service) ingestPage(ctx context.Context, c *storage.Chat, msgs []*tg.Message, caps map[int64]string, guard bool) (int, error) {
 	if len(msgs) == 0 {
 		return 0, nil
 	}
@@ -196,6 +217,12 @@ func (s *Service) ingestPage(ctx context.Context, c *storage.Chat, msgs []*tg.Me
 			// 已完整处理过：有 caption（解析过）或者本来就没有可用的相册 caption
 			continue
 		}
+		// 入库守卫·成人门：只查每个频道最开始的 20 条视频（分两轮各 10 条），
+		// 两轮全无成人标签即关闭频道，本页及后续都不再入库（返回 0，不报错）。
+		// 频道名带成人标记时直接通过，第一轮 10 条全无标签时先不关、再查一轮确认。
+		if guard && s.guardGateCheck(c, guardText(msg, groupCaption(msg.GroupedID), doc)) {
+			return 0, nil
+		}
 		pos := groupPos[msg.ID]
 		item, multi, ok := s.buildPending(c, msg, doc, caps[msg.GroupedID], pos, groupSize[msg.GroupedID])
 		if !ok {
@@ -248,16 +275,13 @@ func (s *Service) buildPending(c *storage.Chat, msg *tg.Message, doc *tg.Documen
 	var (
 		duration float64
 		w, h     int
-		fileName string
 	)
 	for _, attr := range doc.Attributes {
-		switch a := attr.(type) {
-		case *tg.DocumentAttributeVideo:
+		if a, ok := attr.(*tg.DocumentAttributeVideo); ok {
 			duration, w, h = a.Duration, a.W, a.H
-		case *tg.DocumentAttributeFilename:
-			fileName = a.FileName
 		}
 	}
+	fileName := docFileName(doc)
 	if fileName == "" {
 		fileName = fmt.Sprintf("doc-%d.mp4", doc.ID)
 	}
@@ -311,13 +335,24 @@ func (s *Service) buildPending(c *storage.Chat, msg *tg.Message, doc *tg.Documen
 	if epNo <= 0 {
 		epNo = 1
 	}
+	// 合并集：单视频文案写「第16集，第17集」时保留末集号（epEnd=17），
+	// 前端显示为「16/17」按钮；相册成员各占一集（范围由 ResolveSized
+	// 按成员分摊），末集等于集号。
+	epEnd := parsed.EpEnd
+	if msg.GroupedID != 0 && groupSize > 1 {
+		epEnd = epNo
+	}
+	if epEnd < epNo {
+		epEnd = epNo
+	}
 
 	item := &storage.PendingSource{
-		ShowName:  showName,
-		NormName:  norm,
-		Intro:     buildIntro(msg.Message),
-		Tags:      parsed.Tags,
-		EpisodeNo: epNo,
+		ShowName:   showName,
+		NormName:   norm,
+		Intro:      buildIntro(msg.Message),
+		Tags:       parsed.Tags,
+		EpisodeNo:  epNo,
+		EpisodeEnd: epEnd,
 		Source: storage.Source{
 			ChatID: c.ID, MessageID: msg.ID, GroupedID: msg.GroupedID,
 			FileName: fileName, FileSize: doc.Size, Duration: duration,

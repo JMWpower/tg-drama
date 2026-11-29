@@ -62,7 +62,7 @@ func (s *Service) RequeueShowPhotos(showID int64) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := s.warmShowPhotos(ctx, api, showID); err != nil {
+		if _, err := s.warmShowPhotos(ctx, api, showID); err != nil {
 			log.Printf("预热预览图失败 show=%d: %v", showID, err)
 		}
 	}()
@@ -109,11 +109,12 @@ func (s *Service) PlaybackDeferred() bool {
 	return s.playbackStreams > 0 || time.Now().Before(s.floodUntil)
 }
 
-// warmShowPhotos 批量取该剧缺图的消息，逐张排进下载队列
-func (s *Service) warmShowPhotos(ctx context.Context, api *tg.Client, showID int64) error {
+// warmShowPhotos 批量取该剧缺图的消息，逐张排进下载队列。
+// 返回值表示是否排进了至少一张下载（供封面回填判断「这次有没有进展」）。
+func (s *Service) warmShowPhotos(ctx context.Context, api *tg.Client, showID int64) (bool, error) {
 	locs, err := s.db.ListShowPhotoLocs(showID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	byChat := make(map[int64][]int, 2)
 	missing := 0
@@ -138,16 +139,17 @@ func (s *Service) warmShowPhotos(ctx context.Context, api *tg.Client, showID int
 		missing++
 	}
 	if missing == 0 {
-		return nil
+		return false, nil
 	}
+	queued := false
 	for chatPK, ids := range byChat {
 		if s.PlaybackDeferred() {
-			return nil
+			return queued, nil
 		}
 		// 全局最小间隔：快速切剧时每部剧都要发一次 getMessages，
 		// 没有闸门的话几次切换就会连成一条密集请求。
 		if !s.warmGate.wait(ctx, warmBatchGap) {
-			return nil
+			return queued, nil
 		}
 		chat, cerr := s.db.GetChat(chatPK)
 		if cerr != nil {
@@ -171,7 +173,7 @@ func (s *Service) warmShowPhotos(ctx context.Context, api *tg.Client, showID int
 		if gerr != nil {
 			if s.noteFlood(gerr) {
 				log.Printf("预热预览图触发限流，暂停后续请求 show=%d chat=%d", showID, chatPK)
-				return nil
+				return queued, nil
 			}
 			log.Printf("预热预览图取消息失败 show=%d chat=%d: %v", showID, chatPK, gerr)
 			continue
@@ -187,10 +189,11 @@ func (s *Service) warmShowPhotos(ctx context.Context, api *tg.Client, showID int
 			}
 			if size := largestPhotoSize(photo); size != nil {
 				s.enqueuePhoto(showID, photo, size)
+				queued = true
 			}
 		}
 	}
-	return nil
+	return queued, nil
 }
 
 // PhotoCacheUsage 统计预览图缓存占用的字节数与文件数
